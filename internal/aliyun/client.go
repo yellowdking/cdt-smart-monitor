@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,11 +95,17 @@ func NewClient() *Client {
 }
 
 type InstanceSnapshot struct {
-	Status   string
-	PublicIP string
+	Status             string
+	PublicIP           string
+	InstanceType       string
+	ZoneID             string
+	OSType             string
+	InstanceChargeType string
+	SpotStrategy       string
+	SpotDuration       int
 }
 
-// DescribeInstance fetches ECS instance status and primary public IPv4.
+// DescribeInstance fetches ECS instance status, public IPv4, and billing spec metadata.
 func (c *Client) DescribeInstance(ctx context.Context, s domain.Server) (InstanceSnapshot, error) {
 	if err := validateRegion(s.Region); err != nil {
 		return InstanceSnapshot{Status: domain.StatusUnknown}, err
@@ -122,8 +129,14 @@ func (c *Client) DescribeInstance(ctx context.Context, s domain.Server) (Instanc
 	var resp struct {
 		Instances struct {
 			Instance []struct {
-				Status          string `json:"Status"`
-				PublicIpAddress struct {
+				Status             string `json:"Status"`
+				InstanceType       string `json:"InstanceType"`
+				ZoneId             string `json:"ZoneId"`
+				OSType             string `json:"OSType"`
+				InstanceChargeType string `json:"InstanceChargeType"`
+				SpotStrategy       string `json:"SpotStrategy"`
+				SpotDuration       int    `json:"SpotDuration"`
+				PublicIpAddress    struct {
 					IpAddress []string `json:"IpAddress"`
 				} `json:"PublicIpAddress"`
 				EipAddress struct {
@@ -143,7 +156,220 @@ func (c *Client) DescribeInstance(ctx context.Context, s domain.Server) (Instanc
 	if ip == "" && len(inst.PublicIpAddress.IpAddress) > 0 {
 		ip = inst.PublicIpAddress.IpAddress[0]
 	}
-	return InstanceSnapshot{Status: inst.Status, PublicIP: ip}, nil
+	return InstanceSnapshot{
+		Status:             inst.Status,
+		PublicIP:           ip,
+		InstanceType:       strings.TrimSpace(inst.InstanceType),
+		ZoneID:             strings.TrimSpace(inst.ZoneId),
+		OSType:             strings.ToLower(strings.TrimSpace(inst.OSType)),
+		InstanceChargeType: strings.TrimSpace(inst.InstanceChargeType),
+		SpotStrategy:       strings.TrimSpace(inst.SpotStrategy),
+		SpotDuration:       inst.SpotDuration,
+	}, nil
+}
+
+func expectedCurrencyForSite(site string) string {
+	if site == domain.SiteChina {
+		return "CNY"
+	}
+	return "USD"
+}
+
+func currencyMatchesSite(site, currency string) bool {
+	cur := strings.ToUpper(strings.TrimSpace(currency))
+	if cur == "" {
+		return true
+	}
+	return cur == expectedCurrencyForSite(site)
+}
+
+// GetComputeHourlyRate queries the current hourly ECS compute rate for a PostPaid or Spot instance.
+// For PrePaid instances it returns 0 without making extra API calls.
+func (c *Client) GetComputeHourlyRate(ctx context.Context, s domain.Server) (float64, error) {
+	if err := validateRegion(s.Region); err != nil {
+		return 0, err
+	}
+	if strings.EqualFold(s.InstanceChargeType, "PrePaid") {
+		return 0, nil
+	}
+	if strings.TrimSpace(s.InstanceType) == "" {
+		return 0, fmt.Errorf("missing instance_type for %s", s.InstanceID)
+	}
+	endpoint := c.ecsEndpointFn(s.Region)
+
+	// Spot / preemptible instance -> query latest hourly spot market price.
+	if s.SpotStrategy != "" && !strings.EqualFold(s.SpotStrategy, "NoSpot") {
+		params := map[string]string{
+			"Action":       "DescribeSpotPriceHistory",
+			"Version":      "2014-05-26",
+			"RegionId":     s.Region,
+			"NetworkType":  "vpc",
+			"InstanceType": s.InstanceType,
+		}
+		if s.ZoneID != "" {
+			params["ZoneId"] = s.ZoneID
+		}
+		if s.OSType == "linux" || s.OSType == "windows" {
+			params["OSType"] = s.OSType
+		}
+		if s.SpotDuration >= 0 {
+			params["SpotDuration"] = strconv.Itoa(s.SpotDuration)
+		}
+		body, err := c.doRPC(ctx, endpoint, s.AccessKeyID, s.AccessKeySecret, params)
+		if err != nil {
+			return 0, err
+		}
+		var resp struct {
+			Currency   string `json:"Currency"`
+			SpotPrices struct {
+				SpotPriceType []struct {
+					SpotPrice float64 `json:"SpotPrice"`
+					Timestamp string  `json:"Timestamp"`
+				} `json:"SpotPriceType"`
+			} `json:"SpotPrices"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return 0, err
+		}
+		if !currencyMatchesSite(s.Site, resp.Currency) {
+			return 0, fmt.Errorf("spot price currency mismatch: got %s for site %s", resp.Currency, s.Site)
+		}
+		items := resp.SpotPrices.SpotPriceType
+		if len(items) == 0 {
+			return 0, fmt.Errorf("empty spot price history for %s in %s", s.InstanceType, s.Region)
+		}
+		latestIdx := 0
+		latestTS, _ := time.Parse(time.RFC3339, items[0].Timestamp)
+		for i := 1; i < len(items); i++ {
+			ts, err := time.Parse(time.RFC3339, items[i].Timestamp)
+			if err == nil && (latestTS.IsZero() || ts.After(latestTS)) {
+				latestTS = ts
+				latestIdx = i
+			} else if latestTS.IsZero() && items[i].Timestamp >= items[latestIdx].Timestamp {
+				latestIdx = i
+			}
+		}
+		if items[latestIdx].SpotPrice < 0 {
+			return 0, fmt.Errorf("invalid negative spot price %.6f", items[latestIdx].SpotPrice)
+		}
+		return items[latestIdx].SpotPrice, nil
+	}
+
+	// Standard PostPaid ECS compute hourly price.
+	params := map[string]string{
+		"Action":       "DescribePrice",
+		"Version":      "2014-05-26",
+		"RegionId":     s.Region,
+		"ResourceType": "instance",
+		"InstanceType": s.InstanceType,
+		"PriceUnit":    "Hour",
+	}
+	body, err := c.doRPC(ctx, endpoint, s.AccessKeyID, s.AccessKeySecret, params)
+	if err != nil {
+		return 0, err
+	}
+	var resp struct {
+		PriceInfo struct {
+			Price struct {
+				Currency    string  `json:"Currency"`
+				TradePrice  float64 `json:"TradePrice"`
+				DetailInfos struct {
+					DetailInfo []struct {
+						Resource   string  `json:"Resource"`
+						TradePrice float64 `json:"TradePrice"`
+					} `json:"DetailInfo"`
+				} `json:"DetailInfos"`
+			} `json:"Price"`
+		} `json:"PriceInfo"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return 0, err
+	}
+	p := resp.PriceInfo.Price
+	if !currencyMatchesSite(s.Site, p.Currency) {
+		return 0, fmt.Errorf("instance price currency mismatch: got %s for site %s", p.Currency, s.Site)
+	}
+	for _, d := range p.DetailInfos.DetailInfo {
+		if strings.EqualFold(d.Resource, "instanceType") && d.TradePrice >= 0 {
+			return d.TradePrice, nil
+		}
+	}
+	if p.TradePrice < 0 {
+		return 0, fmt.Errorf("invalid negative instance price %.6f", p.TradePrice)
+	}
+	return p.TradePrice, nil
+}
+
+// GetDiskHourlyRate sums the hourly price of all PostPaid disks attached to the ECS instance.
+// These disks continue billing even when the instance is stopped in StopCharging mode.
+func (c *Client) GetDiskHourlyRate(ctx context.Context, s domain.Server) (float64, error) {
+	if err := validateRegion(s.Region); err != nil {
+		return 0, err
+	}
+	endpoint := c.ecsEndpointFn(s.Region)
+	body, err := c.doRPC(ctx, endpoint, s.AccessKeyID, s.AccessKeySecret, map[string]string{
+		"Action":     "DescribeDisks",
+		"Version":    "2014-05-26",
+		"RegionId":   s.Region,
+		"InstanceId": s.InstanceID,
+	})
+	if err != nil {
+		return 0, err
+	}
+	var diskResp struct {
+		Disks struct {
+			Disk []struct {
+				Category         string `json:"Category"`
+				Size             int    `json:"Size"`
+				DiskChargeType   string `json:"DiskChargeType"`
+				PerformanceLevel string `json:"PerformanceLevel"`
+			} `json:"Disk"`
+		} `json:"Disks"`
+	}
+	if err := json.Unmarshal(body, &diskResp); err != nil {
+		return 0, err
+	}
+
+	var total float64
+	for _, d := range diskResp.Disks.Disk {
+		if !strings.EqualFold(d.DiskChargeType, "PostPaid") || d.Category == "" || d.Size <= 0 {
+			continue
+		}
+		params := map[string]string{
+			"Action":              "DescribePrice",
+			"Version":             "2014-05-26",
+			"RegionId":            s.Region,
+			"ResourceType":        "disk",
+			"PriceUnit":           "Hour",
+			"DataDisk.1.Category": d.Category,
+			"DataDisk.1.Size":     strconv.Itoa(d.Size),
+		}
+		if d.PerformanceLevel != "" {
+			params["DataDisk.1.PerformanceLevel"] = d.PerformanceLevel
+		}
+		pBody, err := c.doRPC(ctx, endpoint, s.AccessKeyID, s.AccessKeySecret, params)
+		if err != nil {
+			return 0, err
+		}
+		var pResp struct {
+			PriceInfo struct {
+				Price struct {
+					Currency   string  `json:"Currency"`
+					TradePrice float64 `json:"TradePrice"`
+				} `json:"Price"`
+			} `json:"PriceInfo"`
+		}
+		if err := json.Unmarshal(pBody, &pResp); err != nil {
+			return 0, err
+		}
+		if !currencyMatchesSite(s.Site, pResp.PriceInfo.Price.Currency) {
+			return 0, fmt.Errorf("disk price currency mismatch: got %s for site %s", pResp.PriceInfo.Price.Currency, s.Site)
+		}
+		if pResp.PriceInfo.Price.TradePrice > 0 {
+			total += pResp.PriceInfo.Price.TradePrice
+		}
+	}
+	return total, nil
 }
 
 func (c *Client) StartInstance(ctx context.Context, s domain.Server) error {

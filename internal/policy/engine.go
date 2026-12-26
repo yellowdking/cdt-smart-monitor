@@ -10,14 +10,18 @@ import (
 )
 
 type ServerEval struct {
-	ServerID            int64
-	EffectiveTrafficCap float64
-	EffectiveCostCap    float64
-	RemainingTrafficGB  float64
-	CompositeHeadroom   float64
-	DynamicWeight       float64
-	ShouldCutoff        bool
-	CutoffReason        string
+	ServerID             int64
+	EffectiveTrafficCap  float64
+	EffectiveCostCap     float64
+	RemainingTrafficGB   float64
+	ProjectedCostUSD     float64
+	ProjectedMonthEndUSD float64
+	EffectiveHourlyRate  float64
+	HasCostProjection    bool
+	CompositeHeadroom    float64
+	DynamicWeight        float64
+	ShouldCutoff         bool
+	CutoffReason         string
 }
 
 type Action struct {
@@ -42,14 +46,19 @@ type Decision struct {
 }
 
 type ServerLoadPlan struct {
-	ServerID       int64   `json:"server_id"`
-	Name           string  `json:"name"`
-	HeadroomPct    int     `json:"headroom_pct"`
-	RemainingGB    float64 `json:"remaining_gb"`
-	WeightPct      int     `json:"weight_pct"`
-	ScheduledHours int     `json:"scheduled_hours"`
-	PeakHours      int     `json:"peak_hours"`
-	Eligible       bool    `json:"eligible"`
+	ServerID             int64   `json:"server_id"`
+	Name                 string  `json:"name"`
+	HeadroomPct          int     `json:"headroom_pct"`
+	RemainingGB          float64 `json:"remaining_gb"`
+	ProjectedCostUSD     float64 `json:"projected_cost_usd"`
+	ProjectedMonthEndUSD float64 `json:"projected_month_end_usd"`
+	EffectiveCostCap     float64 `json:"effective_cost_cap"`
+	EffectiveHourlyRate  float64 `json:"effective_hourly_rate"`
+	HasCostProjection    bool    `json:"has_cost_projection"`
+	WeightPct            int     `json:"weight_pct"`
+	ScheduledHours       int     `json:"scheduled_hours"`
+	PeakHours            int     `json:"peak_hours"`
+	Eligible             bool    `json:"eligible"`
 }
 
 type HourSlot struct {
@@ -84,7 +93,7 @@ type DailySchedule struct {
 	ServerPlans        []ServerLoadPlan `json:"server_plans"`
 }
 
-// IsLockActive reports whether a server currently has an unexpired monthly cutoff lock.
+// IsLockActive reports whether a server currently has an unexpired cutoff lock.
 func IsLockActive(s domain.Server, now time.Time) bool {
 	if s.LockedUntil == "" {
 		return false
@@ -94,6 +103,19 @@ func IsLockActive(s domain.Server, now time.Time) bool {
 		return false
 	}
 	return now.Before(t)
+}
+
+// EffectiveKeepAliveFails returns active consecutive keep-alive failure count,
+// automatically resetting to 0 after KeepAliveFailCooldown so transient NoStock
+// outages never permanently sideline a healthy server.
+func EffectiveKeepAliveFails(s domain.Server, now time.Time) int {
+	if s.KeepAliveFails <= 0 {
+		return 0
+	}
+	if !s.LastKeepAliveFailAt.IsZero() && now.Sub(s.LastKeepAliveFailAt) >= domain.KeepAliveFailCooldown {
+		return 0
+	}
+	return s.KeepAliveFails
 }
 
 func ApplyInternalBuffer(limit, buf float64) float64 {
@@ -107,11 +129,25 @@ func ApplyInternalBuffer(limit, buf float64) float64 {
 }
 
 func EvaluateServer(s domain.Server, now time.Time) ServerEval {
+	return EvaluateServerInTZ(s, now, "Asia/Shanghai")
+}
+
+func EvaluateServerInTZ(s domain.Server, now time.Time, tz string) ServerEval {
+	proj := ProjectServerCost(s, now, tz)
+	costBuf := domain.InternalCostBufferFallbackUSD
+	if proj.HasProjection {
+		costBuf = domain.InternalCostBufferUSD
+	}
+
 	effTraffic := ApplyInternalBuffer(s.MaxTrafficGB, domain.InternalTrafficBufferGB)
-	effCost := ApplyInternalBuffer(s.MaxCostUSD, domain.InternalCostBufferUSD)
+	effCost := ApplyInternalBuffer(s.MaxCostUSD, costBuf)
 
 	remT := math.Max(0, effTraffic-s.UsedTrafficGB)
-	remC := math.Max(0, effCost-s.BilledCostUSD)
+	effectiveCostUsed := s.BilledCostUSD
+	if proj.HasProjection && proj.ProjectedMonthEndUSD > effectiveCostUsed {
+		effectiveCostUsed = proj.ProjectedMonthEndUSD
+	}
+	remC := math.Max(0, effCost-effectiveCostUsed)
 
 	tRatio := 1.0
 	if effTraffic > 0 {
@@ -123,33 +159,45 @@ func EvaluateServer(s domain.Server, now time.Time) ServerEval {
 	}
 
 	ev := ServerEval{
-		ServerID:            s.ID,
-		EffectiveTrafficCap: effTraffic,
-		EffectiveCostCap:    effCost,
-		RemainingTrafficGB:  remT,
-		CompositeHeadroom:   math.Min(tRatio, cRatio),
+		ServerID:             s.ID,
+		EffectiveTrafficCap:  effTraffic,
+		EffectiveCostCap:     effCost,
+		RemainingTrafficGB:   remT,
+		ProjectedCostUSD:     proj.ProjectedCostUSD,
+		ProjectedMonthEndUSD: proj.ProjectedMonthEndUSD,
+		EffectiveHourlyRate:  proj.RunHourlyRate,
+		HasCostProjection:    proj.HasProjection,
+		CompositeHeadroom:    math.Min(tRatio, cRatio),
+	}
+
+	// Realized BSS cost always takes precedence (including upgrading a projected cooldown lock to full-month lock).
+	if effCost > 0 && s.BilledCostUSD >= effCost {
+		ev.ShouldCutoff = true
+		ev.CutoffReason = domain.LockReasonCost
+		ev.CompositeHeadroom = 0
+		return ev
 	}
 
 	if IsLockActive(s, now) {
 		ev.ShouldCutoff = true
 		ev.CutoffReason = s.LockReason
 		if ev.CutoffReason == "" {
-			ev.CutoffReason = "cost_cutoff"
+			ev.CutoffReason = domain.LockReasonCost
 		}
 		ev.CompositeHeadroom = 0
 		ev.RemainingTrafficGB = 0
 		return ev
 	}
 
-	if effCost > 0 && s.BilledCostUSD >= effCost {
+	if effCost > 0 && proj.HasProjection && proj.ProjectedMonthEndUSD >= effCost {
 		ev.ShouldCutoff = true
-		ev.CutoffReason = "cost_cutoff"
+		ev.CutoffReason = domain.LockReasonProjectedCost
 		ev.CompositeHeadroom = 0
 		return ev
 	}
 	if effTraffic > 0 && s.UsedTrafficGB >= effTraffic {
 		ev.ShouldCutoff = true
-		ev.CutoffReason = "traffic_cutoff"
+		ev.CutoffReason = domain.LockReasonTraffic
 		ev.CompositeHeadroom = 0
 		ev.RemainingTrafficGB = 0
 		return ev
@@ -208,7 +256,7 @@ func normalizeRevertMode(mode string) string {
 
 // computeDynamicWeights assigns smooth progressive load-balancing weights (H^2.2 * capScale * failPenalty)
 // so healthier machines naturally absorb proportionally more peak & normal hours without cliff starvation.
-func computeDynamicWeights(eligible []domain.Server, evals map[int64]ServerEval) ([]float64, float64) {
+func computeDynamicWeights(eligible []domain.Server, evals map[int64]ServerEval, now time.Time) ([]float64, float64) {
 	n := len(eligible)
 	weights := make([]float64, n)
 	if n == 0 {
@@ -230,10 +278,11 @@ func computeDynamicWeights(eligible []domain.Server, evals map[int64]ServerEval)
 			capScale = math.Sqrt(ev.EffectiveTrafficCap / avgEffT)
 		}
 		w := math.Pow(h, 2.2) * capScale
-		// Only penalize repeated keep-alive failures (>= 2) so 1 transient preemption doesn't churn the schedule.
-		if s.KeepAliveFails >= domain.MaxKeepAliveFailures {
+		// Only penalize active consecutive keep-alive failures (>= 2) within cooldown window.
+		fails := EffectiveKeepAliveFails(s, now)
+		if fails >= domain.MaxKeepAliveFailures {
 			w = 0.001
-		} else if s.KeepAliveFails >= 2 {
+		} else if fails >= 2 {
 			w *= 0.35
 		}
 		weights[i] = w
@@ -370,7 +419,7 @@ func BuildDailySchedule(pool domain.PoolConfig, servers []domain.Server, now tim
 	eligible := make([]domain.Server, 0, len(servers))
 	eligibleMap := make(map[int64]domain.Server, len(servers))
 	for _, s := range servers {
-		ev := EvaluateServer(s, now)
+		ev := EvaluateServerInTZ(s, now, pool.Timezone)
 		evals[s.ID] = ev
 		nameByID[s.ID] = s.Name
 		if !ev.ShouldCutoff && s.InPool {
@@ -385,7 +434,7 @@ func BuildDailySchedule(pool domain.PoolConfig, servers []domain.Server, now tim
 		return eligible[i].ID < eligible[j].ID
 	})
 
-	weights, totalWeight := computeDynamicWeights(eligible, evals)
+	weights, totalWeight := computeDynamicWeights(eligible, evals, now)
 
 	// Balance score & headroom gap
 	balanceScore := 100
@@ -555,14 +604,19 @@ func BuildDailySchedule(pool domain.PoolConfig, servers []domain.Server, now tim
 		ev := evals[s.ID]
 		_, isElig := eligibleMap[s.ID]
 		plans = append(plans, ServerLoadPlan{
-			ServerID:       s.ID,
-			Name:           s.Name,
-			HeadroomPct:    int(math.Round(ev.CompositeHeadroom * 100)),
-			RemainingGB:    math.Round(ev.RemainingTrafficGB*10) / 10,
-			WeightPct:      int(math.Round(weightByID[s.ID] * 100)),
-			ScheduledHours: schedHoursBySrv[s.ID],
-			PeakHours:      peakHoursBySrv[s.ID],
-			Eligible:       isElig,
+			ServerID:             s.ID,
+			Name:                 s.Name,
+			HeadroomPct:          int(math.Round(ev.CompositeHeadroom * 100)),
+			RemainingGB:          math.Round(ev.RemainingTrafficGB*10) / 10,
+			ProjectedCostUSD:     math.Round(ev.ProjectedCostUSD*10000) / 10000,
+			ProjectedMonthEndUSD: math.Round(ev.ProjectedMonthEndUSD*10000) / 10000,
+			EffectiveCostCap:     math.Round(ev.EffectiveCostCap*1000) / 1000,
+			EffectiveHourlyRate:  math.Round(ev.EffectiveHourlyRate*100000) / 100000,
+			HasCostProjection:    ev.HasCostProjection,
+			WeightPct:            int(math.Round(weightByID[s.ID] * 100)),
+			ScheduledHours:       schedHoursBySrv[s.ID],
+			PeakHours:            peakHoursBySrv[s.ID],
+			Eligible:             isElig,
 		})
 	}
 
@@ -696,18 +750,23 @@ func EvaluatePool(pool domain.PoolConfig, servers []domain.Server, now time.Time
 
 	// 1. Dual-threshold safety check across ALL servers (ALWAYS overrides manual selection, keep-alive & rotation)
 	for _, s := range servers {
-		ev := EvaluateServer(s, now)
+		ev := EvaluateServerInTZ(s, now, pool.Timezone)
 		evals[s.ID] = ev
 		if ev.ShouldCutoff {
 			if s.Status == domain.StatusRunning || s.Status == domain.StatusStarting {
+				costInfo := fmt.Sprintf("费用 $%.3f/$%.2f", s.BilledCostUSD, ev.EffectiveCostCap)
+				if ev.HasCostProjection && ev.ProjectedMonthEndUSD > s.BilledCostUSD+0.0005 {
+					costInfo = fmt.Sprintf("费用 $%.3f (预估 $%.3f)/$%.2f", s.BilledCostUSD, ev.ProjectedMonthEndUSD, ev.EffectiveCostCap)
+				}
 				dec.Actions = append(dec.Actions, Action{
 					ServerID: s.ID,
 					Type:     "stop",
 					StopMode: stopMode,
-					Reason:   fmt.Sprintf("触发%s：流量 %.1f/%.0fGB，费用 $%.3f/$%.2f", ev.CutoffReason, s.UsedTrafficGB, ev.EffectiveTrafficCap, s.BilledCostUSD, ev.EffectiveCostCap),
+					Reason:   fmt.Sprintf("触发%s：流量 %.1f/%.0fGB，%s", ev.CutoffReason, s.UsedTrafficGB, ev.EffectiveTrafficCap, costInfo),
 				})
 			}
-			if !IsLockActive(s, now) {
+			upgradeProjectedLock := IsLockActive(s, now) && s.LockReason == domain.LockReasonProjectedCost && ev.CutoffReason == domain.LockReasonCost
+			if !IsLockActive(s, now) || upgradeProjectedLock {
 				dec.Actions = append(dec.Actions, Action{
 					ServerID: s.ID,
 					Type:     "lock",
@@ -767,9 +826,9 @@ func EvaluatePool(pool domain.PoolConfig, servers []domain.Server, now time.Time
 		} else if srv, ok := eligibleMap[pool.ManualServerID]; !ok {
 			dec.ClearManualSelection = true
 			dec.ClearManualReason = "手动指定节点已熔断或不可用，自动切回智能排班"
-		} else if srv.Status == domain.StatusStopped && srv.KeepAliveFails >= domain.MaxKeepAliveFailures && len(eligible) > 1 {
+		} else if srv.Status == domain.StatusStopped && EffectiveKeepAliveFails(srv, now) >= domain.MaxKeepAliveFailures && len(eligible) > 1 {
 			dec.ClearManualSelection = true
-			dec.ClearManualReason = fmt.Sprintf("手动指定节点 %s 连续 %d 次拉起失败，自动切回智能排班", srv.Name, srv.KeepAliveFails)
+			dec.ClearManualReason = fmt.Sprintf("手动指定节点 %s 连续 %d 次拉起失败，自动切回智能排班", srv.Name, EffectiveKeepAliveFails(srv, now))
 		} else {
 			cp := srv
 			manualPinned = &cp
@@ -830,7 +889,7 @@ func EvaluatePool(pool domain.PoolConfig, servers []domain.Server, now time.Time
 				}
 				return dec
 			}
-			if srv, okSrv := eligibleMap[ovID]; okSrv && srv.KeepAliveFails < domain.MaxKeepAliveFailures {
+			if srv, okSrv := eligibleMap[ovID]; okSrv && EffectiveKeepAliveFails(srv, now) < domain.MaxKeepAliveFailures {
 				// Still protect against sudden billing spikes
 				if (srv.BilledCostUSD - srv.PrevCostUSD) <= domain.GlobalRefreshCostDeltaUSD {
 					dec.Phase = "normal"
@@ -910,9 +969,9 @@ func EvaluatePool(pool domain.PoolConfig, servers []domain.Server, now time.Time
 		} else {
 			reason = "选择当前最健康机器上岗"
 		}
-	} else if current.Status == domain.StatusStopped && current.KeepAliveFails >= domain.MaxKeepAliveFailures && len(eligible) > 1 {
+	} else if current.Status == domain.StatusStopped && EffectiveKeepAliveFails(*current, now) >= domain.MaxKeepAliveFailures && len(eligible) > 1 {
 		needSwitch = true
-		reason = fmt.Sprintf("抢占式保活连续 %d 次拉起失败，自动故障转移至备机", current.KeepAliveFails)
+		reason = fmt.Sprintf("抢占式保活连续 %d 次拉起失败，自动故障转移至备机", EffectiveKeepAliveFails(*current, now))
 	} else {
 		if deltaSwitch, deltaReason := CheckRefreshDelta(*current, inPeak, pool.PeakMaxSliceGB, pool.CurrentSliceStartTrafficGB); deltaSwitch {
 			needSwitch = true
@@ -930,7 +989,7 @@ func EvaluatePool(pool domain.PoolConfig, servers []domain.Server, now time.Time
 				}
 				dec.PeakOverrideUntil = now.Add(time.Duration(remMins) * time.Minute)
 			}
-		} else if scheduledServer != nil && current.ID != scheduledServer.ID && scheduledServer.KeepAliveFails < domain.MaxKeepAliveFailures {
+		} else if scheduledServer != nil && current.ID != scheduledServer.ID && EffectiveKeepAliveFails(*scheduledServer, now) < domain.MaxKeepAliveFailures {
 			if inPeak {
 				// Clock-aligned dynamic peak handoff (suppress bounce-back during PeakOverrideUntil after burst-cap handoff).
 				if !now.Before(pool.PeakOverrideUntil) {
@@ -955,8 +1014,12 @@ func EvaluatePool(pool domain.PoolConfig, servers []domain.Server, now time.Time
 	var target domain.Server
 	if !needSwitch && current != nil {
 		target = *current
-		if target.Status == domain.StatusStopped && target.KeepAlive {
-			reason = "抢占式保活：当班实例被抢占停止，正在自动拉起"
+		if target.Status == domain.StatusStopped {
+			if localNow.Hour() == pool.ActiveStartHour && localNow.Minute() < 15 && WindowDurationHours(pool.ActiveStartHour, pool.ActiveEndHour) < 24 {
+				reason = "活跃时段自动开机"
+			} else if target.KeepAlive {
+				reason = "抢占式保活：当班实例被抢占停止，正在自动拉起"
+			}
 		}
 		dec.Summary = fmt.Sprintf("维持 %s 值班（%s）", target.Name, dec.Phase)
 	} else if forcedTarget != nil {

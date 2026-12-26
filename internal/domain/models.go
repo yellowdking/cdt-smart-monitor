@@ -6,8 +6,10 @@ import "time"
 const (
 	// InternalTrafficBufferGB reserves 30GB internally to absorb Aliyun CDT API delay.
 	InternalTrafficBufferGB = 30.0
-	// InternalCostBufferUSD reserves $0.05 internally to absorb Aliyun BSS billing delay.
-	InternalCostBufferUSD = 0.05
+	// InternalCostBufferUSD reserves $0.02 internally when real-time cost projection is active.
+	InternalCostBufferUSD = 0.02
+	// InternalCostBufferFallbackUSD reserves $0.05 internally when no hourly rate is available yet.
+	InternalCostBufferFallbackUSD = 0.05
 	// GlobalRefreshTrafficDeltaGB triggers immediate stop+switch when traffic jumps >30GB between two refreshes
 	// (overridden during peak hours when PeakMaxSliceGB > 0).
 	GlobalRefreshTrafficDeltaGB = 30.0
@@ -17,6 +19,18 @@ const (
 	MinSmartRotationInstances = 2
 	// MaxKeepAliveFailures before a preempted duty instance triggers pool failover.
 	MaxKeepAliveFailures = 3
+	// KeepAliveFailCooldown automatically restores a server after consecutive start failures (e.g. transient NoStock).
+	KeepAliveFailCooldown = 2 * time.Hour
+	// ProjectedCutoffCooldown pauses a server stopped by projected cost to let BSS settle before confirming a full-month lock.
+	ProjectedCutoffCooldown = 4 * time.Hour
+	// MaxSingleAccrualHours caps one accrual step to avoid post-downtime double counting.
+	MaxSingleAccrualHours = 6.0
+)
+
+const (
+	LockReasonCost          = "cost_cutoff"
+	LockReasonProjectedCost = "projected_cost_cutoff"
+	LockReasonTraffic       = "traffic_cutoff"
 )
 
 type RotationStrategy string
@@ -64,23 +78,42 @@ type Server struct {
 	InstanceID      string    `json:"instance_id"`
 	AccessKeyID     string    `json:"access_key_id"`
 	AccessKeySecret string    `json:"access_key_secret,omitempty"`
-	InPool          bool      `json:"in_pool"`
-	KeepAlive       bool      `json:"keep_alive"`       // 抢占式实例保活开关（阈值熔断与闲时关机优先于保活）
-	KeepAliveFails  int       `json:"keep_alive_fails"` // 连续抢占拉起失败次数，满 3 次自动故障转移
-	Priority        int       `json:"priority"`
-	MaxTrafficGB    float64   `json:"max_traffic_gb"` // Default 200
-	MaxCostUSD      float64   `json:"max_cost_usd"`   // Default 0.50
-	Status          string    `json:"status"`
-	PublicIP        string    `json:"public_ip"`
-	UsedTrafficGB   float64   `json:"used_traffic_gb"`
-	PrevTrafficGB   float64   `json:"prev_traffic_gb"`
-	BilledCostUSD   float64   `json:"billed_cost_usd"`
-	PrevCostUSD     float64   `json:"prev_cost_usd"`
-	LockedUntil     string    `json:"locked_until,omitempty"`
-	LockReason      string    `json:"lock_reason,omitempty"`
-	LastSyncAt      string    `json:"last_sync_at,omitempty"`
-	LastError       string    `json:"last_error,omitempty"`
-	LastActiveAt    time.Time `json:"last_active_at"`
+	InPool              bool      `json:"in_pool"`
+	KeepAlive           bool      `json:"keep_alive"`       // 抢占式实例保活开关（阈值熔断与闲时关机优先于保活）
+	KeepAliveFails      int       `json:"keep_alive_fails"` // 连续抢占拉起失败次数，满 3 次自动故障转移
+	LastKeepAliveFailAt time.Time `json:"last_keep_alive_fail_at,omitempty"`
+	Priority            int       `json:"priority"`
+	MaxTrafficGB        float64   `json:"max_traffic_gb"` // Default 200
+	MaxCostUSD          float64   `json:"max_cost_usd"`   // Default 0.50
+	Status              string    `json:"status"`
+	PublicIP            string    `json:"public_ip"`
+	InstanceType        string    `json:"instance_type,omitempty"`
+	ZoneID              string    `json:"zone_id,omitempty"`
+	OSType              string    `json:"os_type,omitempty"`
+	InstanceChargeType  string    `json:"instance_charge_type,omitempty"`
+	SpotStrategy        string    `json:"spot_strategy,omitempty"`
+	SpotDuration        int       `json:"spot_duration,omitempty"`
+	UsedTrafficGB       float64   `json:"used_traffic_gb"`
+	PrevTrafficGB       float64   `json:"prev_traffic_gb"`
+	BilledCostUSD       float64   `json:"billed_cost_usd"`
+	PrevCostUSD         float64   `json:"prev_cost_usd"`
+	// Real-time cost projection (water-bucket unbilled ledger + live hourly pricing + BSS calibration)
+	RunHourlyRate        float64   `json:"run_hourly_rate,omitempty"`         // API-fetched running rate (compute + disk)
+	StopHourlyRate       float64   `json:"stop_hourly_rate,omitempty"`        // API-fetched stopped rate (PostPaid disks)
+	LearnedHourlyRate    float64   `json:"learned_hourly_rate,omitempty"`     // Auto-calibrated running rate from BSS deltas
+	LearnedStopRate      float64   `json:"learned_stop_rate,omitempty"`       // Auto-calibrated stopped rate from BSS deltas
+	CustomHourlyRate     float64   `json:"custom_hourly_rate,omitempty"`      // Optional user override (>0)
+	UnbilledCostUSD      float64   `json:"unbilled_cost_usd,omitempty"`       // Accumulated cost not yet reflected in BSS
+	LastCostAccrualAt    time.Time `json:"last_cost_accrual_at,omitempty"`    // Last ledger accrual timestamp
+	LastBillChangeAt     time.Time `json:"last_bill_change_at,omitempty"`     // Last time BSS BilledCostUSD increased
+	LastPriceSyncAt      time.Time `json:"last_price_sync_at,omitempty"`      // Last time pricing APIs succeeded
+	AccruedRunHours      float64   `json:"accrued_run_hours,omitempty"`       // Running hours accumulated since last BSS delta
+	AccruedStopHours     float64   `json:"accrued_stop_hours,omitempty"`      // Stopped hours accumulated since last BSS delta
+	LockedUntil          string    `json:"locked_until,omitempty"`
+	LockReason           string    `json:"lock_reason,omitempty"`
+	LastSyncAt           string    `json:"last_sync_at,omitempty"`
+	LastError            string    `json:"last_error,omitempty"`
+	LastActiveAt         time.Time `json:"last_active_at"`
 }
 
 // PoolConfig stores the streamlined smart rotation & manual override configuration.

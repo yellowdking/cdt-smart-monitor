@@ -70,9 +70,13 @@ func Open(dataDir string) (*Store, error) {
 			loaded.Auth.Passkeys = []domain.PasskeyCredential{}
 		}
 		var maxServerID int64
-		for _, srv := range loaded.Servers {
-			if srv.ID > maxServerID {
-				maxServerID = srv.ID
+		for i := range loaded.Servers {
+			if loaded.Servers[i].ID > maxServerID {
+				maxServerID = loaded.Servers[i].ID
+			}
+			// Migrate legacy permanently-sidelined servers that predated LastKeepAliveFailAt cooldown tracking.
+			if loaded.Servers[i].KeepAliveFails >= domain.MaxKeepAliveFailures && loaded.Servers[i].LastKeepAliveFailAt.IsZero() {
+				loaded.Servers[i].KeepAliveFails = 0
 			}
 		}
 		if loaded.NextServerID <= maxServerID {

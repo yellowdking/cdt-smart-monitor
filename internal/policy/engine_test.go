@@ -399,3 +399,150 @@ func TestComputeManualUntilMidnightCrossNextDayOffset(t *testing.T) {
 		t.Fatalf("expected next_slot across midnight to evaluate next day's dayOffset and revert at %v, got %v", want, until.In(loc))
 	}
 }
+
+func TestProjectedCostWaterBucketAndCutoff(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	t0 := time.Date(2026, 12, 26, 10, 0, 0, 0, loc)
+	s := domain.Server{
+		ID:                1,
+		Name:              "hk",
+		InPool:            true,
+		Status:            domain.StatusRunning,
+		MaxTrafficGB:      200,
+		MaxCostUSD:        0.50,
+		BilledCostUSD:     0.44,
+		PrevCostUSD:       0.44,
+		RunHourlyRate:     0.02,
+		LastCostAccrualAt: t0,
+	}
+
+	// 1.5h later, BSS still lagged at $0.44; live projected = $0.44 + $0.03 = $0.47 (< $0.48 effective cap).
+	ev1 := EvaluateServerInTZ(s, t0.Add(90*time.Minute), "Asia/Shanghai")
+	if ev1.ShouldCutoff {
+		t.Fatalf("expected no cutoff at $0.47 projected (< $0.48), got %+v", ev1)
+	}
+	if ev1.ProjectedCostUSD < 0.469 || ev1.ProjectedCostUSD > 0.471 {
+		t.Fatalf("expected projected cost 0.47, got %.4f", ev1.ProjectedCostUSD)
+	}
+
+	// 2.0h later, BSS STILL lagged at $0.44; live projected = $0.48 >= $0.48 -> preemptive projected_cost_cutoff!
+	ev2 := EvaluateServerInTZ(s, t0.Add(120*time.Minute), "Asia/Shanghai")
+	if !ev2.ShouldCutoff || ev2.CutoffReason != domain.LockReasonProjectedCost {
+		t.Fatalf("expected projected_cost_cutoff at $0.48 projected, got %+v", ev2)
+	}
+
+	// Water-bucket deduction: after 2h running ($0.04 unbilled), BSS settles 1h (+$0.02 -> $0.46).
+	// Remaining unbilled must be $0.02 (NOT zeroed!), so projected remains $0.48!
+	t2 := t0.Add(120 * time.Minute)
+	AccrueServerCost(&s, t2, "Asia/Shanghai")
+	ReconcileBilledCost(&s, 0.46, true, t2)
+	if s.UnbilledCostUSD < 0.019 || s.UnbilledCostUSD > 0.021 {
+		t.Fatalf("expected remaining unbilled 0.02 after $0.02 BSS settlement, got %.4f", s.UnbilledCostUSD)
+	}
+	proj := ProjectServerCost(s, t2, "Asia/Shanghai")
+	if proj.ProjectedCostUSD < 0.479 || proj.ProjectedCostUSD > 0.481 {
+		t.Fatalf("expected smooth projected total 0.48, got %.4f", proj.ProjectedCostUSD)
+	}
+
+	// Month rollover ($0.46 -> $0.00) must reset unbilled ledger.
+	ReconcileBilledCost(&s, 0.00, true, t2.Add(time.Hour))
+	if s.UnbilledCostUSD != 0 {
+		t.Fatalf("expected unbilled reset to 0 on billing cycle rollover, got %.4f", s.UnbilledCostUSD)
+	}
+}
+
+func TestMonthEndDiskReserveSafeOnDay1AndProtectsLateMonth(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	// Day 1 (740h left): high list disk price must NOT cause false Day-1 lock.
+	day1 := time.Date(2026, 12, 1, 4, 0, 0, 0, loc)
+	s := domain.Server{
+		ID:                1,
+		Name:              "hk",
+		InPool:            true,
+		Status:            domain.StatusRunning,
+		MaxTrafficGB:      200,
+		MaxCostUSD:        0.50,
+		BilledCostUSD:     0.01,
+		RunHourlyRate:     0.002,
+		StopHourlyRate:    0.001,
+		LastCostAccrualAt: day1,
+	}
+	evDay1 := EvaluateServerInTZ(s, day1, "Asia/Shanghai")
+	if evDay1.ShouldCutoff {
+		t.Fatalf("Day 1 must never false-lock on uncalibrated disk list price, got %+v", evDay1)
+	}
+
+	// Late month (Dec 27, ~100h left): Billed $0.46 + 100h * $0.00025 disk reserve = $0.485 >= $0.48 -> preemptive cutoff!
+	late := time.Date(2026, 12, 27, 20, 0, 0, 0, loc)
+	s.BilledCostUSD = 0.46
+	s.StopHourlyRate = 0.00025
+	s.LastCostAccrualAt = late
+	evLate := EvaluateServerInTZ(s, late, "Asia/Shanghai")
+	if !evLate.ShouldCutoff || evLate.CutoffReason != domain.LockReasonProjectedCost {
+		t.Fatalf("expected late-month disk reserve to trigger projected_cost_cutoff, got %+v", evLate)
+	}
+}
+
+func TestKeepAliveFailCooldownAutoRecovery(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	failAt := time.Date(2026, 12, 19, 22, 0, 0, 0, loc)
+	s := domain.Server{
+		ID:                  1,
+		Name:                "hk",
+		InPool:              true,
+		KeepAlive:           true,
+		KeepAliveFails:      3,
+		LastKeepAliveFailAt: failAt,
+		Status:              domain.StatusStopped,
+		MaxTrafficGB:        200,
+		MaxCostUSD:          0.50,
+	}
+
+	// 30 minutes after failure: still in cooldown (fails == 3).
+	if got := EffectiveKeepAliveFails(s, failAt.Add(30*time.Minute)); got != 3 {
+		t.Fatalf("expected 3 fails during cooldown, got %d", got)
+	}
+	// 2 hours later: cooldown expired -> auto-recovers to 0 so hk is never deadlocked for days!
+	if got := EffectiveKeepAliveFails(s, failAt.Add(domain.KeepAliveFailCooldown)); got != 0 {
+		t.Fatalf("expected 0 fails after cooldown expiry, got %d", got)
+	}
+}
+
+func TestProjectedLockUpgradesToRealizedLock(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	now := time.Date(2026, 12, 26, 15, 0, 0, 0, loc)
+	pool := domain.PoolConfig{
+		Enabled:         true,
+		Timezone:        "Asia/Shanghai",
+		ActiveStartHour: 8,
+		ActiveEndHour:   24,
+		PeakStartHour:   18,
+		PeakEndHour:     24,
+		Strategy:        domain.StrategySmartHybrid,
+	}
+	servers := []domain.Server{
+		{
+			ID:                1,
+			Name:              "hk",
+			InPool:            true,
+			Status:            domain.StatusStopped,
+			MaxTrafficGB:      200,
+			MaxCostUSD:        0.50,
+			BilledCostUSD:     0.48,
+			RunHourlyRate:     0.002,
+			LastCostAccrualAt: now,
+			LockedUntil:       now.Add(2 * time.Hour).Format(time.RFC3339),
+			LockReason:        domain.LockReasonProjectedCost,
+		},
+	}
+	dec := EvaluatePool(pool, servers, now)
+	upgraded := false
+	for _, a := range dec.Actions {
+		if a.Type == "lock" && a.ServerID == 1 && a.Reason == domain.LockReasonCost {
+			upgraded = true
+		}
+	}
+	if !upgraded {
+		t.Fatalf("expected projected_cost_cutoff lock to upgrade to cost_cutoff once BilledCostUSD hits cap, got %+v", dec.Actions)
+	}
+}

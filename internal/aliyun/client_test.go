@@ -213,3 +213,86 @@ func TestValidateRegionBlocksURLInjection(t *testing.T) {
 		t.Fatal("expected invalid region to be rejected on StopInstance")
 	}
 }
+
+func TestDescribeInstanceAndPricingAPIs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch q.Get("Action") {
+		case "DescribeInstances":
+			_, _ = w.Write([]byte(`{"Instances":{"Instance":[{"Status":"Running","InstanceType":"ecs.e-c1m1.large","ZoneId":"cn-hongkong-b","OSType":"linux","InstanceChargeType":"PostPaid","SpotStrategy":"SpotAsPriceGo","SpotDuration":1,"PublicIpAddress":{"IpAddress":["8.217.9.20"]}}]}}`))
+		case "DescribeSpotPriceHistory":
+			_, _ = w.Write([]byte(`{"Currency":"USD","SpotPrices":{"SpotPriceType":[{"SpotPrice":0.0012,"Timestamp":"2026-12-26T06:00:00Z"},{"SpotPrice":0.0018,"Timestamp":"2026-12-26T07:00:00Z"}]}}`))
+		case "DescribeDisks":
+			_, _ = w.Write([]byte(`{"Disks":{"Disk":[{"Category":"cloud_essd","Size":20,"DiskChargeType":"PostPaid","PerformanceLevel":"PL0"},{"Category":"cloud_efficiency","Size":40,"DiskChargeType":"PrePaid"}]}}`))
+		case "DescribePrice":
+			if q.Get("ResourceType") == "disk" {
+				_, _ = w.Write([]byte(`{"PriceInfo":{"Price":{"Currency":"USD","TradePrice":0.0004}}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"PriceInfo":{"Price":{"Currency":"USD","TradePrice":0.025,"DetailInfos":{"DetailInfo":[{"Resource":"instanceType","TradePrice":0.019},{"Resource":"systemDisk","TradePrice":0.006}]}}}}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient()
+	c.ecsEndpointFn = func(region string) string { return srv.URL + "/" }
+
+	s := domain.Server{
+		Site:            domain.SiteIntl,
+		Region:          "cn-hongkong",
+		InstanceID:      "i-test123",
+		AccessKeyID:     "AKID",
+		AccessKeySecret: "AKSECRET",
+	}
+
+	snap, err := c.DescribeInstance(context.Background(), s)
+	if err != nil {
+		t.Fatalf("DescribeInstance failed: %v", err)
+	}
+	if snap.InstanceType != "ecs.e-c1m1.large" || snap.SpotStrategy != "SpotAsPriceGo" || snap.ZoneID != "cn-hongkong-b" {
+		t.Fatalf("unexpected instance snapshot: %+v", snap)
+	}
+
+	s.InstanceType = snap.InstanceType
+	s.ZoneID = snap.ZoneID
+	s.OSType = snap.OSType
+	s.InstanceChargeType = snap.InstanceChargeType
+	s.SpotStrategy = snap.SpotStrategy
+	s.SpotDuration = snap.SpotDuration
+
+	spotRate, err := c.GetComputeHourlyRate(context.Background(), s)
+	if err != nil {
+		t.Fatalf("GetComputeHourlyRate (spot) failed: %v", err)
+	}
+	if spotRate < 0.00179 || spotRate > 0.00181 {
+		t.Fatalf("expected latest spot price 0.0018, got %.6f", spotRate)
+	}
+
+	// Non-spot PostPaid should extract instanceType trade price (0.019), excluding bundled systemDisk.
+	s.SpotStrategy = "NoSpot"
+	postPaidRate, err := c.GetComputeHourlyRate(context.Background(), s)
+	if err != nil {
+		t.Fatalf("GetComputeHourlyRate (postpaid) failed: %v", err)
+	}
+	if postPaidRate < 0.0189 || postPaidRate > 0.0191 {
+		t.Fatalf("expected instanceType price 0.019, got %.6f", postPaidRate)
+	}
+
+	// PrePaid should return 0 without error.
+	s.InstanceChargeType = "PrePaid"
+	prePaidRate, err := c.GetComputeHourlyRate(context.Background(), s)
+	if err != nil || prePaidRate != 0 {
+		t.Fatalf("expected PrePaid compute rate 0, got rate=%.6f err=%v", prePaidRate, err)
+	}
+
+	// Disk rate should sum only PostPaid disks (0.0004) and ignore PrePaid disks.
+	diskRate, err := c.GetDiskHourlyRate(context.Background(), s)
+	if err != nil {
+		t.Fatalf("GetDiskHourlyRate failed: %v", err)
+	}
+	if diskRate < 0.00039 || diskRate > 0.00041 {
+		t.Fatalf("expected disk rate 0.0004, got %.6f", diskRate)
+	}
+}

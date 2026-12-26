@@ -317,7 +317,11 @@
             </label>
             <label class="block">
               <span id="eMaxCostLabel" class="block text-xs leading-4 text-slate-700">金额上限 ($)</span>
-              <input id="eMaxUSD" type="number" min="0.1" max="50" step="0.05" class="input-line mt-1 w-full h-9 rounded-xl px-3 text-[13px] leading-5 font-mono-num" />
+              <input id="eMaxUSD" type="number" min="0.1" max="50" step="0.01" class="input-line mt-1 w-full h-9 rounded-xl px-3 text-[13px] leading-5 font-mono-num" />
+            </label>
+            <label class="block sm:col-span-2">
+              <span class="block text-xs leading-4 text-slate-700">自定义小时单价（留空自动）</span>
+              <input id="eCustomRate" type="number" min="0" max="100" step="0.0001" placeholder="自动获取与校准" class="input-line mt-1 w-full h-9 rounded-xl px-3 text-[13px] leading-5 font-mono-num" />
             </label>
           </div>
 
@@ -391,7 +395,7 @@
             </label>
             <label class="block">
               <span id="fMaxCostLabel" class="block text-xs leading-4 text-slate-700">金额上限 ($)</span>
-              <input id="fMaxUSD" type="number" min="0.1" max="50" step="0.05" value="0.50" class="input-line mt-1 w-full h-9 rounded-xl px-3 text-[13px] leading-5 font-mono-num" />
+              <input id="fMaxUSD" type="number" min="0.1" max="50" step="0.01" value="0.50" class="input-line mt-1 w-full h-9 rounded-xl px-3 text-[13px] leading-5 font-mono-num" />
             </label>
           </div>
           <label class="inline-flex items-center gap-2 text-[13px] leading-5 text-slate-700 cursor-pointer">
@@ -577,7 +581,7 @@
           <div>
             <span class="text-xs leading-4 font-mono-num text-slate-600">04 · 默认双上限</span>
             <h2 class="text-base leading-6 font-semibold text-slate-900 mt-0.5">单机默认流量与金额上限</h2>
-            <p class="text-sm leading-5 text-slate-700 mt-1">系统内部统一预留 30GB 流量安全垫与 $0.05 金额安全垫。</p>
+            <p class="text-sm leading-5 text-slate-700 mt-1">自动预判未出账费用与月底盘费，触线提前停机。</p>
           </div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <label class="block">
@@ -586,7 +590,7 @@
             </label>
             <label class="block">
               <span class="block text-[13px] leading-5 text-slate-700">默认金额上限 ($)</span>
-              <input id="pMaxCost" type="number" min="0.1" max="50" step="0.05" class="input-line mt-1 w-full h-9 rounded-xl px-3 text-[13px] leading-5 font-mono-num" />
+              <input id="pMaxCost" type="number" min="0.1" max="50" step="0.01" class="input-line mt-1 w-full h-9 rounded-xl px-3 text-[13px] leading-5 font-mono-num" />
             </label>
           </div>
         </div>
@@ -1203,7 +1207,16 @@
       return loadStatePromise;
     }
 
+    function getServerPlan(serverId) {
+      const plans = (appState && appState.schedule && appState.schedule.server_plans) || [];
+      return plans.find(pl => pl.server_id === serverId) || null;
+    }
+
     function serverHeadroom(s) {
+      const pl = s ? getServerPlan(s.id) : null;
+      if (pl && Number.isFinite(Number(pl.headroom_pct))) {
+        return Math.max(0, Math.min(1, Number(pl.headroom_pct) / 100));
+      }
       const maxT = Number(s && s.max_traffic_gb) || 0;
       const usedT = Number(s && s.used_traffic_gb) || 0;
       const maxC = Number(s && s.max_cost_usd) || 0;
@@ -1213,6 +1226,13 @@
       const tR = effT > 0 ? Math.max(0, Math.min(1, (effT - usedT) / effT)) : 1;
       const cR = effC > 0 ? Math.max(0, Math.min(1, (effC - billedC) / effC)) : 1;
       return Math.min(tR, cR);
+    }
+
+    function formatLockReason(reason) {
+      if (reason === 'projected_cost_cutoff') return '预判金额停机（冷却复核中）';
+      if (reason === 'cost_cutoff') return '本月已熔断锁定（金额）';
+      if (reason === 'traffic_cutoff') return '本月已熔断锁定（流量）';
+      return reason ? `本月已熔断锁定（${reason}）` : '本月已熔断锁定';
     }
 
     let selectedSlotScope = '1';
@@ -1444,22 +1464,32 @@
         return;
       }
       grid.innerHTML = servers.map(s => {
+        const pl = getServerPlan(s.id);
         const usedT = Number(s.used_traffic_gb) || 0;
         const maxT = Number(s.max_traffic_gb) || 0;
         const billedC = Number(s.billed_cost_usd) || 0;
         const maxC = Number(s.max_cost_usd) || 0;
         const effT = applyBuffer(maxT, 30);
-        const effC = applyBuffer(maxC, 0.05);
+        const hasProj = !!(pl && pl.has_cost_projection);
+        const projC = hasProj ? (Number(pl.projected_month_end_usd) || billedC) : billedC;
+        const effC = (pl && Number(pl.effective_cost_cap) > 0) ? Number(pl.effective_cost_cap) : applyBuffer(maxC, 0.05);
+        const displayC = Math.max(billedC, projC);
         const tPct = Math.max(0, Math.min(100, (usedT / Math.max(1, maxT)) * 100));
-        const cPct = Math.max(0, Math.min(100, (billedC / Math.max(0.01, maxC)) * 100));
+        const cPct = Math.max(0, Math.min(100, (displayC / Math.max(0.01, maxC)) * 100));
         const headroomPct = Math.round(serverHeadroom(s) * 100);
         const isDuty = s.id === currentID;
         const isRun = s.status === 'Running';
         const locked = isLockActive(s);
         const lockReason = String(s.lock_reason || '').trim();
+        const isProjLock = lockReason === 'projected_cost_cutoff';
         const sym = currencySym(s.site);
         const dotCls = isRun ? 'bg-emerald-500 live-dot' : 'bg-slate-400';
         const stText = isRun ? 'text-emerald-800' : 'text-slate-600';
+        const showProj = hasProj && projC > billedC + 0.004;
+        const hourlyRate = pl && Number(pl.effective_hourly_rate) > 0 ? Number(pl.effective_hourly_rate) : 0;
+        const costTitle = hourlyRate > 0
+          ? `实账 ${sym}${billedC.toFixed(3)} · 预估 ${sym}${projC.toFixed(3)} · ${sym}${hourlyRate.toFixed(4)}/h`
+          : '';
 
         const cardBody = `
           <div class="p-5 flex flex-col justify-between gap-4 h-full cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 rounded-2xl" tabindex="0" role="button" data-open-detail="${s.id}">
@@ -1477,7 +1507,7 @@
                 </span>
               </div>
 
-              ${locked ? `<div class="text-xs leading-4 px-3 py-1.5 rounded-lg bg-rose-50 border border-rose-300 text-rose-800">${lockReason ? `本月已熔断锁定（${esc(lockReason)}）` : '本月已熔断锁定'}</div>` : ''}
+              ${locked ? `<div class="text-xs leading-4 px-3 py-1.5 rounded-lg ${isProjLock ? 'bg-amber-50 border border-amber-300 text-amber-900' : 'bg-rose-50 border border-rose-300 text-rose-800'}">${esc(formatLockReason(lockReason))}</div>` : ''}
               ${s.last_error ? `<div class="text-xs leading-4 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 truncate" title="${esc(s.last_error)}">同步提示：${esc(s.last_error)}</div>` : ''}
 
               <div class="space-y-3 pt-1">
@@ -1490,13 +1520,13 @@
                     <div class="h-full rounded-full ${effT > 0 && usedT >= effT ? 'bg-rose-600' : 'bg-slate-900'}" style="width:${tPct.toFixed(1)}%"></div>
                   </div>
                 </div>
-                <div>
-                  <div class="flex justify-between text-sm leading-5 mb-1.5">
-                    <span class="text-slate-700">本月费用</span>
-                    <span class="font-mono-num font-semibold text-slate-900">${sym}${billedC.toFixed(3)} <span class="text-slate-600 font-normal">/ ${sym}${maxC.toFixed(2)}</span></span>
+                <div ${costTitle ? `title="${esc(costTitle)}"` : ''}>
+                  <div class="flex justify-between text-sm leading-5 mb-1.5 gap-2">
+                    <span class="text-slate-700 shrink-0">本月费用</span>
+                    <span class="font-mono-num font-semibold text-slate-900 text-right">${sym}${billedC.toFixed(3)}${showProj ? ` <span class="text-amber-700 font-medium">· 预估 ${sym}${projC.toFixed(3)}</span>` : ''} <span class="text-slate-600 font-normal">/ ${sym}${maxC.toFixed(2)}</span></span>
                   </div>
                   <div class="h-1.5 rounded-full bg-slate-200 overflow-hidden">
-                    <div class="h-full rounded-full ${effC > 0 && billedC >= effC ? 'bg-rose-600' : 'bg-amber-500'}" style="width:${cPct.toFixed(1)}%"></div>
+                    <div class="h-full rounded-full ${effC > 0 && displayC >= effC ? 'bg-rose-600' : 'bg-amber-500'}" style="width:${cPct.toFixed(1)}%"></div>
                   </div>
                 </div>
               </div>
@@ -1543,6 +1573,7 @@
       document.getElementById('eAkSecret').value = '';
       document.getElementById('eMaxGB').value = s.max_traffic_gb;
       document.getElementById('eMaxUSD').value = s.max_cost_usd;
+      document.getElementById('eCustomRate').value = Number(s.custom_hourly_rate) > 0 ? s.custom_hourly_rate : '';
       document.getElementById('eKeepAlive').checked = !!s.keep_alive;
       const delBtn = document.getElementById('modalDeleteBtn');
       delBtn.dataset.armed = '0';
@@ -2095,6 +2126,7 @@
                 access_key_secret: document.getElementById('eAkSecret').value.trim(),
                 max_traffic_gb: Number(document.getElementById('eMaxGB').value) || 200,
                 max_cost_usd: Number(document.getElementById('eMaxUSD').value) || 0.50,
+                custom_hourly_rate: Math.max(0, Number(document.getElementById('eCustomRate').value) || 0),
                 keep_alive: document.getElementById('eKeepAlive').checked
               })
             });

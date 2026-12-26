@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -38,6 +39,8 @@ const (
 	passkeyBeginWindow       = time.Minute
 	passkeyBeginMaxPerMin    = 20
 	passkeyBeginMaxTracked   = 1024
+	computePriceSyncInterval = 30 * time.Minute
+	diskPriceSyncInterval    = 6 * time.Hour
 )
 
 var (
@@ -51,12 +54,14 @@ var (
 )
 
 type serverSyncMeta struct {
-	hasCDTBaseline bool
-	hasBSSBaseline bool
-	syncedOnce     bool
-	lastFreshSync  time.Time
-	lastCDTOk      bool
-	lastBSSOk      bool
+	hasCDTBaseline       bool
+	hasBSSBaseline       bool
+	syncedOnce           bool
+	lastFreshSync        time.Time
+	lastCDTOk            bool
+	lastBSSOk            bool
+	lastComputePriceSync time.Time
+	lastDiskPriceSync    time.Time
 }
 
 type passkeyBeginRate struct {
@@ -445,6 +450,59 @@ func (a *App) syncOneServerNoLock(ctx context.Context, id int64) error {
 	prevMeta := a.syncMeta[id]
 	a.metaMu.Unlock()
 
+	var (
+		computeRate   float64
+		computeRateOK bool
+		diskRate      float64
+		diskRateOK    bool
+	)
+	if ecsErr == nil {
+		specSrv := *target
+		specSrv.InstanceType = inst.InstanceType
+		specSrv.ZoneID = inst.ZoneID
+		specSrv.OSType = inst.OSType
+		specSrv.InstanceChargeType = inst.InstanceChargeType
+		specSrv.SpotStrategy = inst.SpotStrategy
+		specSrv.SpotDuration = inst.SpotDuration
+
+		specChanged := specSrv.InstanceType != target.InstanceType ||
+			specSrv.SpotStrategy != target.SpotStrategy ||
+			specSrv.InstanceChargeType != target.InstanceChargeType
+		needComputePrice := specSrv.InstanceType != "" && (prevMeta.lastComputePriceSync.IsZero() || now.Sub(prevMeta.lastComputePriceSync) >= computePriceSyncInterval || specChanged)
+		needDiskPrice := prevMeta.lastDiskPriceSync.IsZero() || now.Sub(prevMeta.lastDiskPriceSync) >= diskPriceSyncInterval
+
+		if needComputePrice || needDiskPrice {
+			var pwg sync.WaitGroup
+			if needComputePrice {
+				pwg.Add(1)
+				go func() {
+					defer pwg.Done()
+					rate, err := a.ali.GetComputeHourlyRate(ctx, specSrv)
+					if err != nil {
+						a.logger.Debug("compute price sync skipped", "server", specSrv.Name, "err", err)
+						return
+					}
+					computeRate = rate
+					computeRateOK = true
+				}()
+			}
+			if needDiskPrice {
+				pwg.Add(1)
+				go func() {
+					defer pwg.Done()
+					rate, err := a.ali.GetDiskHourlyRate(ctx, specSrv)
+					if err != nil {
+						a.logger.Debug("disk price sync skipped", "server", specSrv.Name, "err", err)
+						return
+					}
+					diskRate = rate
+					diskRateOK = true
+				}()
+			}
+			pwg.Wait()
+		}
+	}
+
 	syncTime := now
 	if loc, err := time.LoadLocation(snap.Pool.Timezone); err == nil {
 		syncTime = now.In(loc)
@@ -455,16 +513,59 @@ func (a *App) syncOneServerNoLock(ctx context.Context, id int64) error {
 	nextMeta.lastFreshSync = now
 	nextMeta.lastCDTOk = (cdtErr == nil)
 	nextMeta.lastBSSOk = (bssErr == nil)
+	if computeRateOK {
+		nextMeta.lastComputePriceSync = now
+	}
+	if diskRateOK {
+		nextMeta.lastDiskPriceSync = now
+	}
 
 	err := a.store.Update(func(st *domain.AppState) error {
 		for i := range st.Servers {
 			if st.Servers[i].ID == id {
+				// Accrue elapsed runtime/idle cost using previous known status BEFORE overwriting Status.
+				policy.AccrueServerCost(&st.Servers[i], now, st.Pool.Timezone)
+
+				// Auto-clear expired KeepAliveFails cooldown cleanly.
+				if st.Servers[i].KeepAliveFails > 0 && policy.EffectiveKeepAliveFails(st.Servers[i], now) == 0 {
+					st.Servers[i].KeepAliveFails = 0
+					st.Servers[i].LastKeepAliveFailAt = time.Time{}
+				}
+
 				if ecsErr == nil {
 					st.Servers[i].Status = inst.Status
 					st.Servers[i].PublicIP = inst.PublicIP
+					if inst.InstanceType != "" {
+						st.Servers[i].InstanceType = inst.InstanceType
+					}
+					if inst.ZoneID != "" {
+						st.Servers[i].ZoneID = inst.ZoneID
+					}
+					if inst.OSType != "" {
+						st.Servers[i].OSType = inst.OSType
+					}
+					if inst.InstanceChargeType != "" {
+						st.Servers[i].InstanceChargeType = inst.InstanceChargeType
+					}
+					if inst.SpotStrategy != "" {
+						st.Servers[i].SpotStrategy = inst.SpotStrategy
+					}
+					st.Servers[i].SpotDuration = inst.SpotDuration
 					if inst.Status == domain.StatusRunning {
 						st.Servers[i].KeepAliveFails = 0
+						st.Servers[i].LastKeepAliveFailAt = time.Time{}
 					}
+				}
+				oldStopRate := st.Servers[i].StopHourlyRate
+				if diskRateOK {
+					st.Servers[i].StopHourlyRate = diskRate
+				}
+				if computeRateOK {
+					st.Servers[i].RunHourlyRate = computeRate + st.Servers[i].StopHourlyRate
+					st.Servers[i].LastPriceSyncAt = now
+				} else if diskRateOK && st.Servers[i].RunHourlyRate > 0 {
+					st.Servers[i].RunHourlyRate = math.Max(st.Servers[i].StopHourlyRate, st.Servers[i].RunHourlyRate-oldStopRate+st.Servers[i].StopHourlyRate)
+					st.Servers[i].LastPriceSyncAt = now
 				}
 				if cdtErr == nil {
 					hadCDTBaseline := prevMeta.hasCDTBaseline || (!prevMeta.syncedOnce && st.Servers[i].LastSyncAt != "" && !strings.Contains(st.Servers[i].LastError, "CDT:"))
@@ -478,12 +579,7 @@ func (a *App) syncOneServerNoLock(ctx context.Context, id int64) error {
 				}
 				if bssErr == nil {
 					hadBSSBaseline := prevMeta.hasBSSBaseline || (!prevMeta.syncedOnce && st.Servers[i].LastSyncAt != "" && !strings.Contains(st.Servers[i].LastError, "BSS:"))
-					if !hadBSSBaseline {
-						st.Servers[i].PrevCostUSD = costUSD
-					} else {
-						st.Servers[i].PrevCostUSD = st.Servers[i].BilledCostUSD
-					}
-					st.Servers[i].BilledCostUSD = costUSD
+					policy.ReconcileBilledCost(&st.Servers[i], costUSD, hadBSSBaseline, now)
 					nextMeta.hasBSSBaseline = true
 				}
 				st.Servers[i].LastSyncAt = syncTime.Format("2006-01-02 15:04:05")
@@ -521,7 +617,46 @@ func (a *App) clearExpiredLocksLocked(now time.Time) map[int64]bool {
 			lockTime, validLockTime := parseLockTime(srv)
 			meta := metaSnap[srv.ID]
 
-			// Only unlock after a fresh sync at/after lock expiry succeeded for BOTH CDT and BSS.
+			// Projected-cost cooldown lock: re-evaluate after fresh BSS sync.
+			if srv.LockReason == domain.LockReasonProjectedCost {
+				freshOK := meta.lastBSSOk && (!validLockTime || !meta.lastFreshSync.Before(lockTime))
+				if !freshOK {
+					pending[srv.ID] = true
+					continue
+				}
+				probe := srv
+				probe.LockedUntil = ""
+				probe.LockReason = ""
+				probe.UnbilledCostUSD = 0
+				probe.LastCostAccrualAt = now
+				ev := policy.EvaluateServerInTZ(probe, now, st.Pool.Timezone)
+				if ev.ShouldCutoff || (ev.EffectiveCostCap > 0 && ev.EffectiveCostCap-ev.ProjectedMonthEndUSD < 0.01) {
+					until := policy.NextBillingCycleReset(now, st.Pool.Timezone).Format(time.RFC3339)
+					st.Servers[i].LockedUntil = until
+					st.Servers[i].LockReason = domain.LockReasonCost
+					st.Servers[i].UnbilledCostUSD = 0
+					st.Servers[i].LastCostAccrualAt = now
+					store.AppendEvent(st, "warn", srv.Name, "预判复核转本月锁定", fmt.Sprintf("冷却后实账 $%.3f（月底预估 $%.3f），已转为本月锁定至 %s", srv.BilledCostUSD, ev.ProjectedMonthEndUSD, until))
+					changed = true
+					continue
+				}
+				st.Servers[i].LockedUntil = ""
+				st.Servers[i].LockReason = ""
+				st.Servers[i].KeepAliveFails = 0
+				st.Servers[i].LastKeepAliveFailAt = time.Time{}
+				st.Servers[i].UnbilledCostUSD = 0
+				st.Servers[i].AccruedRunHours = 0
+				st.Servers[i].AccruedStopHours = 0
+				st.Servers[i].LastCostAccrualAt = now
+				if st.Servers[i].LearnedHourlyRate > 0 && (srv.LastBillChangeAt.IsZero() || now.Sub(srv.LastBillChangeAt) >= domain.ProjectedCutoffCooldown) {
+					st.Servers[i].LearnedHourlyRate *= 0.8
+				}
+				store.AppendEvent(st, "info", srv.Name, "预判冷却复核通过", fmt.Sprintf("实账 $%.3f 仍低于安全线 $%.2f，已恢复入池", srv.BilledCostUSD, ev.EffectiveCostCap))
+				changed = true
+				continue
+			}
+
+			// Monthly cutoff lock: unlock only after a fresh sync at/after lock expiry succeeded for BOTH CDT and BSS.
 			freshOK := meta.lastCDTOk && meta.lastBSSOk && (!validLockTime || !meta.lastFreshSync.Before(lockTime))
 			if !freshOK {
 				pending[srv.ID] = true
@@ -532,7 +667,9 @@ func (a *App) clearExpiredLocksLocked(now time.Time) map[int64]bool {
 			probe := srv
 			probe.LockedUntil = ""
 			probe.LockReason = ""
-			if policy.EvaluateServer(probe, now).ShouldCutoff {
+			probe.UnbilledCostUSD = 0
+			probe.LastCostAccrualAt = now
+			if policy.EvaluateServerInTZ(probe, now, st.Pool.Timezone).ShouldCutoff {
 				// Aliyun CDT/BSS counter may lag right after 00:05; keep waiting on subsequent polls
 				// during the grace window rather than immediately re-locking for 31 days.
 				if !validLockTime || now.Sub(lockTime) < rolloverGraceWindow {
@@ -544,8 +681,13 @@ func (a *App) clearExpiredLocksLocked(now time.Time) map[int64]bool {
 			st.Servers[i].LockedUntil = ""
 			st.Servers[i].LockReason = ""
 			st.Servers[i].KeepAliveFails = 0
+			st.Servers[i].LastKeepAliveFailAt = time.Time{}
 			st.Servers[i].PrevTrafficGB = st.Servers[i].UsedTrafficGB
 			st.Servers[i].PrevCostUSD = st.Servers[i].BilledCostUSD
+			st.Servers[i].UnbilledCostUSD = 0
+			st.Servers[i].AccruedRunHours = 0
+			st.Servers[i].AccruedStopHours = 0
+			st.Servers[i].LastCostAccrualAt = now
 			store.AppendEvent(st, "info", srv.Name, "新账期自动解锁", "熔断锁定已到期，新账期指标已复位，已重新恢复入池参与轮换")
 			changed = true
 		}
@@ -627,7 +769,12 @@ func (a *App) evaluateAndExecutePoolLocked(ctx context.Context, now time.Time, a
 				_ = a.store.Update(func(st *domain.AppState) error {
 					for i := range st.Servers {
 						if st.Servers[i].ID == srv.ID {
-							st.Servers[i].KeepAliveFails++
+							if policy.EffectiveKeepAliveFails(st.Servers[i], now) == 0 {
+								st.Servers[i].KeepAliveFails = 1
+							} else {
+								st.Servers[i].KeepAliveFails++
+							}
+							st.Servers[i].LastKeepAliveFailAt = now
 						}
 					}
 					store.AppendEvent(st, "error", srv.Name, "开机/保活失败", err.Error())
@@ -638,9 +785,11 @@ func (a *App) evaluateAndExecutePoolLocked(ctx context.Context, now time.Time, a
 				_ = a.store.Update(func(st *domain.AppState) error {
 					for i := range st.Servers {
 						if st.Servers[i].ID == srv.ID {
+							policy.AccrueServerCost(&st.Servers[i], now, st.Pool.Timezone)
 							st.Servers[i].Status = domain.StatusStarting
 							st.Servers[i].LastActiveAt = now
 							st.Servers[i].KeepAliveFails = 0
+							st.Servers[i].LastKeepAliveFailAt = time.Time{}
 						}
 					}
 					store.AppendEvent(st, "info", srv.Name, "自动开机", act.Reason)
@@ -656,6 +805,7 @@ func (a *App) evaluateAndExecutePoolLocked(ctx context.Context, now time.Time, a
 				_ = a.store.Update(func(st *domain.AppState) error {
 					for i := range st.Servers {
 						if st.Servers[i].ID == srv.ID {
+							policy.AccrueServerCost(&st.Servers[i], now, st.Pool.Timezone)
 							st.Servers[i].Status = domain.StatusStopping
 						}
 					}
@@ -664,7 +814,17 @@ func (a *App) evaluateAndExecutePoolLocked(ctx context.Context, now time.Time, a
 				})
 			}
 		case "lock":
-			until := policy.NextBillingCycleReset(now, snap.Pool.Timezone).Format(time.RFC3339)
+			monthReset := policy.NextBillingCycleReset(now, snap.Pool.Timezone)
+			lockUntil := monthReset
+			lockAction := "本月熔断锁定"
+			if act.Reason == domain.LockReasonProjectedCost {
+				cooldown := now.Add(domain.ProjectedCutoffCooldown)
+				if cooldown.Before(monthReset) {
+					lockUntil = cooldown
+				}
+				lockAction = "预判金额停机锁定"
+			}
+			until := lockUntil.Format(time.RFC3339)
 			srv := serverMap[act.ServerID]
 			_ = a.store.Update(func(st *domain.AppState) error {
 				for i := range st.Servers {
@@ -673,7 +833,7 @@ func (a *App) evaluateAndExecutePoolLocked(ctx context.Context, now time.Time, a
 						st.Servers[i].LockReason = act.Reason
 					}
 				}
-				store.AppendEvent(st, "warn", srv.Name, "本月熔断锁定", fmt.Sprintf("原因: %s，解锁时间: %s", act.Reason, until))
+				store.AppendEvent(st, "warn", srv.Name, lockAction, fmt.Sprintf("原因: %s，复核/解锁时间: %s", act.Reason, until))
 				return nil
 			})
 		case "notify":
@@ -917,7 +1077,7 @@ func (a *App) handlePoolManual(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "节点不存在"})
 		return
 	}
-	if ev := policy.EvaluateServer(*target, now); ev.ShouldCutoff {
+	if ev := policy.EvaluateServerInTZ(*target, now, snap.Pool.Timezone); ev.ShouldCutoff {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("节点 %s 已触及安全熔断线（%s），请先解锁或调整上限", target.Name, ev.CutoffReason)})
 		return
 	}
@@ -1188,6 +1348,10 @@ func (a *App) handleServers(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效的实例ID格式（仅允许字母、数字和连字符）"})
 		return
 	}
+	if req.CustomHourlyRate < 0 || req.CustomHourlyRate > 100 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "自定义小时单价范围无效"})
+		return
+	}
 	var newID int64
 	err := a.store.Update(func(st *domain.AppState) error {
 		req.ID = st.NextServerID
@@ -1281,6 +1445,9 @@ func (a *App) handleServerAction(w http.ResponseWriter, r *http.Request) {
 					}
 					if req.Priority > 0 {
 						st.Servers[i].Priority = req.Priority
+					}
+					if req.CustomHourlyRate >= 0 && req.CustomHourlyRate <= 100 {
+						st.Servers[i].CustomHourlyRate = req.CustomHourlyRate
 					}
 					st.Servers[i].KeepAlive = req.KeepAlive
 					store.AppendEvent(st, "info", st.Servers[i].Name, "更新节点配置", "已保存节点参数与凭据")
@@ -1388,9 +1555,12 @@ func (a *App) handleServerAction(w http.ResponseWriter, r *http.Request) {
 		updateErr := a.store.Update(func(st *domain.AppState) error {
 			for i := range st.Servers {
 				if st.Servers[i].ID == id {
+					now := time.Now()
+					policy.AccrueServerCost(&st.Servers[i], now, st.Pool.Timezone)
 					st.Servers[i].Status = domain.StatusStarting
 					st.Servers[i].KeepAliveFails = 0
-					st.Servers[i].LastActiveAt = time.Now()
+					st.Servers[i].LastKeepAliveFailAt = time.Time{}
+					st.Servers[i].LastActiveAt = now
 					store.AppendEvent(st, "info", srv.Name, "手动开机", "已下发 StartInstance")
 					return nil
 				}
@@ -1421,6 +1591,7 @@ func (a *App) handleServerAction(w http.ResponseWriter, r *http.Request) {
 		updateErr := a.store.Update(func(st *domain.AppState) error {
 			for i := range st.Servers {
 				if st.Servers[i].ID == id {
+					policy.AccrueServerCost(&st.Servers[i], time.Now(), st.Pool.Timezone)
 					st.Servers[i].Status = domain.StatusStopping
 					store.AppendEvent(st, "info", srv.Name, "手动节省停机", "已下发 StopInstance ("+snap.Pool.StopMode+")")
 					return nil
@@ -1459,7 +1630,10 @@ func (a *App) handleServerAction(w http.ResponseWriter, r *http.Request) {
 					st.Servers[i].LockedUntil = ""
 					st.Servers[i].LockReason = ""
 					st.Servers[i].KeepAliveFails = 0
-					store.AppendEvent(st, "info", srv.Name, "手动解锁", "已清除本月熔断锁定")
+					st.Servers[i].LastKeepAliveFailAt = time.Time{}
+					st.Servers[i].UnbilledCostUSD = 0
+					st.Servers[i].LastCostAccrualAt = time.Now()
+					store.AppendEvent(st, "info", srv.Name, "手动解锁", "已清除熔断锁定")
 					return nil
 				}
 			}
@@ -1478,6 +1652,7 @@ func (a *App) handleServerAction(w http.ResponseWriter, r *http.Request) {
 				if st.Servers[i].ID == id {
 					st.Servers[i].KeepAlive = !st.Servers[i].KeepAlive
 					st.Servers[i].KeepAliveFails = 0
+					st.Servers[i].LastKeepAliveFailAt = time.Time{}
 					store.AppendEvent(st, "info", srv.Name, "切换抢占式保活", fmt.Sprintf("保活状态已设为: %v", st.Servers[i].KeepAlive))
 					return nil
 				}
@@ -1912,8 +2087,13 @@ func (a *App) buildWeeklyReport(snap domain.AppState, localNow time.Time) (strin
 		if s.Site == domain.SiteChina {
 			sym = "¥"
 		}
-		fmt.Fprintf(&b, "%s %s (%s): %.2f/%.0f GB | %s%.3f/%s%.2f\n",
-			icon, s.Name, s.Status, s.UsedTrafficGB, s.MaxTrafficGB, sym, s.BilledCostUSD, sym, s.MaxCostUSD)
+		proj := policy.ProjectServerCost(s, localNow, snap.Pool.Timezone)
+		costStr := fmt.Sprintf("%s%.3f/%s%.2f", sym, s.BilledCostUSD, sym, s.MaxCostUSD)
+		if proj.HasProjection && proj.ProjectedMonthEndUSD > s.BilledCostUSD+0.005 {
+			costStr = fmt.Sprintf("%s%.3f(预估%s%.3f)/%s%.2f", sym, s.BilledCostUSD, sym, proj.ProjectedMonthEndUSD, sym, s.MaxCostUSD)
+		}
+		fmt.Fprintf(&b, "%s %s (%s): %.2f/%.0f GB | %s\n",
+			icon, s.Name, s.Status, s.UsedTrafficGB, s.MaxTrafficGB, costStr)
 	}
 	if len(snap.Servers) == 0 {
 		b.WriteString("当前轮换池暂无服务器。")
