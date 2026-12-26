@@ -115,6 +115,9 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", app.handleIndex)
+	mux.HandleFunc("/favicon.svg", serveStaticAsset("image/svg+xml", web.FaviconSVG))
+	mux.HandleFunc("/favicon.ico", serveStaticAsset("image/x-icon", web.FaviconICO))
+	mux.HandleFunc("/apple-touch-icon.png", serveStaticAsset("image/png", web.AppleTouchIconPNG))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -891,6 +894,22 @@ func (a *App) buildStateResponse(now time.Time) stateResponse {
 	return stateResponse{
 		AppState: masked,
 		Schedule: policy.BuildDailySchedule(masked.Pool, masked.Servers, now),
+	}
+}
+
+func serveStaticAsset(contentType string, data []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = w.Write(data)
 	}
 }
 
