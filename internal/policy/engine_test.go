@@ -546,3 +546,165 @@ func TestProjectedLockUpgradesToRealizedLock(t *testing.T) {
 		t.Fatalf("expected projected_cost_cutoff lock to upgrade to cost_cutoff once BilledCostUSD hits cap, got %+v", dec.Actions)
 	}
 }
+
+func TestCostAwareBalanceAccountsForDiskReserve(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	now := time.Date(2027, 1, 1, 10, 0, 0, 0, loc)
+	pool := domain.PoolConfig{
+		Enabled:         true,
+		Timezone:        "Asia/Shanghai",
+		ActiveStartHour: 8,
+		ActiveEndHour:   24,
+		PeakStartHour:   19,
+		PeakEndHour:     24,
+		Strategy:        domain.StrategySmartHybrid,
+	}
+	// Identical traffic (0 GB) and cost ($0) on Day 1, but hk2 has 50% higher disk rate ($0.000418 vs $0.000279).
+	// hk has nearly 2x the runnable cost budget (~223h vs ~119h), so hk must get significantly higher weight & hours from Day 1.
+	servers := []domain.Server{
+		{ID: 1, Name: "hk", Site: domain.SiteIntl, InPool: true, Priority: 10, MaxTrafficGB: 180, MaxCostUSD: 0.45, RunHourlyRate: 0.0012786, StopHourlyRate: 0.0002786},
+		{ID: 2, Name: "hk2", Site: domain.SiteIntl, InPool: true, Priority: 20, MaxTrafficGB: 180, MaxCostUSD: 0.45, RunHourlyRate: 0.0014179, StopHourlyRate: 0.0004179},
+	}
+	sched := BuildDailySchedule(pool, servers, now)
+	if len(sched.ServerPlans) != 2 {
+		t.Fatalf("expected 2 server plans, got %d", len(sched.ServerPlans))
+	}
+	hkPlan, hk2Plan := sched.ServerPlans[0], sched.ServerPlans[1]
+	if hkPlan.WeightPct <= hk2Plan.WeightPct+15 {
+		t.Fatalf("expected hk weight significantly higher than hk2 due to lower disk cost, got hk=%d%% hk2=%d%%", hkPlan.WeightPct, hk2Plan.WeightPct)
+	}
+	if hkPlan.ScheduledHours <= hk2Plan.ScheduledHours {
+		t.Fatalf("expected hk to get more daily hours than hk2, got hk=%dh hk2=%dh", hkPlan.ScheduledHours, hk2Plan.ScheduledHours)
+	}
+}
+
+func TestCostAwareBalanceByHourlyRateAndCap(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	now := time.Date(2027, 1, 5, 12, 0, 0, 0, loc)
+	pool := domain.PoolConfig{
+		Enabled:         true,
+		Timezone:        "Asia/Shanghai",
+		ActiveStartHour: 8,
+		ActiveEndHour:   24,
+		PeakStartHour:   19,
+		PeakEndHour:     24,
+		Strategy:        domain.StrategySmartHybrid,
+	}
+	// Same traffic cap & usage, same cost cap, but exp costs 2.5x per running hour.
+	servers := []domain.Server{
+		{ID: 1, Name: "cheap", Site: domain.SiteIntl, InPool: true, Priority: 10, MaxTrafficGB: 180, MaxCostUSD: 0.45, RunHourlyRate: 0.0010, StopHourlyRate: 0.0002},
+		{ID: 2, Name: "exp", Site: domain.SiteIntl, InPool: true, Priority: 20, MaxTrafficGB: 180, MaxCostUSD: 0.45, RunHourlyRate: 0.0022, StopHourlyRate: 0.0002},
+	}
+	sched := BuildDailySchedule(pool, servers, now)
+	if sched.ServerPlans[0].WeightPct <= sched.ServerPlans[1].WeightPct+25 {
+		t.Fatalf("expected cheaper node to receive much higher weight, got cheap=%d%% exp=%d%%", sched.ServerPlans[0].WeightPct, sched.ServerPlans[1].WeightPct)
+	}
+}
+
+func TestCostImbalanceRebalancesEvenWhenTrafficLow(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	now := time.Date(2027, 1, 15, 20, 0, 0, 0, loc)
+	pool := domain.PoolConfig{
+		Enabled:         true,
+		Timezone:        "Asia/Shanghai",
+		ActiveStartHour: 8,
+		ActiveEndHour:   24,
+		PeakStartHour:   19,
+		PeakEndHour:     24,
+		Strategy:        domain.StrategySmartHybrid,
+		CurrentServerID: 2,
+	}
+	// Traffic is nearly unused on both, but hk2 is much closer to its cost budget than hk.
+	servers := []domain.Server{
+		{ID: 1, Name: "hk", Site: domain.SiteIntl, InPool: true, Priority: 10, Status: domain.StatusStopped, MaxTrafficGB: 180, MaxCostUSD: 0.45, UsedTrafficGB: 18, BilledCostUSD: 0.16, RunHourlyRate: 0.00128, StopHourlyRate: 0.00028},
+		{ID: 2, Name: "hk2", Site: domain.SiteIntl, InPool: true, Priority: 20, Status: domain.StatusRunning, MaxTrafficGB: 180, MaxCostUSD: 0.45, UsedTrafficGB: 12, BilledCostUSD: 0.24, RunHourlyRate: 0.00142, StopHourlyRate: 0.00042},
+	}
+	sched := BuildDailySchedule(pool, servers, now)
+	if sched.ServerPlans[0].WeightPct < 75 {
+		t.Fatalf("expected hk to absorb >=75%% weight to protect cost-tight hk2, got hk=%d%% hk2=%d%%", sched.ServerPlans[0].WeightPct, sched.ServerPlans[1].WeightPct)
+	}
+	dec := EvaluatePool(pool, servers, now)
+	if dec.TargetServerID != 1 {
+		t.Fatalf("expected hk (#1) to take over from cost-tight hk2 (#2), got target #%d", dec.TargetServerID)
+	}
+}
+
+func TestFullMonthCostAndTrafficBalance(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	pool := domain.PoolConfig{
+		Enabled:         true,
+		Timezone:        "Asia/Shanghai",
+		ActiveStartHour: 13, // 11 active hours/day (341h/month, matching real hk+hk2 capacity)
+		ActiveEndHour:   24,
+		PeakStartHour:   19,
+		PeakEndHour:     24,
+		Strategy:        domain.StrategySmartHybrid,
+	}
+	servers := []domain.Server{
+		{ID: 1, Name: "hk", Site: domain.SiteIntl, InPool: true, Priority: 10, MaxTrafficGB: 180, MaxCostUSD: 0.45, RunHourlyRate: 0.0012786, StopHourlyRate: 0.0002786},
+		{ID: 2, Name: "hk2", Site: domain.SiteIntl, InPool: true, Priority: 20, MaxTrafficGB: 180, MaxCostUSD: 0.45, RunHourlyRate: 0.0014179, StopHourlyRate: 0.0004179},
+	}
+	exactCost := []float64{0, 0}
+	realRun := []float64{0.00122, 0.00142}
+	realStop := []float64{0.00028, 0.00045}
+
+	for day := 1; day <= 31; day++ {
+		now := time.Date(2027, 1, day, 13, 0, 0, 0, loc)
+		sched := BuildDailySchedule(pool, servers, now)
+		for i := range servers {
+			if !sched.ServerPlans[i].Eligible {
+				t.Fatalf("day %d: expected %s to stay unlocked with balanced scheduling, billed=$%.3f", day, servers[i].Name, exactCost[i])
+			}
+			rh := float64(sched.ServerPlans[i].ScheduledHours)
+			sh := 24.0 - rh
+			exactCost[i] += rh*realRun[i] + sh*realStop[i]
+			servers[i].BilledCostUSD = float64(int(exactCost[i]*100)) / 100.0
+			servers[i].UsedTrafficGB += rh * 0.16
+		}
+	}
+	for i, s := range servers {
+		if exactCost[i] > s.MaxCostUSD {
+			t.Fatalf("expected %s month-end cost <= $%.2f, got $%.3f", s.Name, s.MaxCostUSD, exactCost[i])
+		}
+	}
+	if diff := exactCost[0] - exactCost[1]; diff > 0.03 || diff < -0.03 {
+		t.Fatalf("expected balanced month-end costs within $0.03, got hk=$%.3f hk2=$%.3f", exactCost[0], exactCost[1])
+	}
+}
+
+func TestReconcileBilledCostIgnoresDiskOnlyDelta(t *testing.T) {
+	now := time.Date(2027, 1, 10, 12, 0, 0, 0, time.UTC)
+	s := domain.Server{
+		ID:                1,
+		BilledCostUSD:     0.10,
+		StopHourlyRate:    0.00042,
+		LearnedHourlyRate: 0.00125,
+		AccruedRunHours:   1.2,
+		AccruedStopHours:  24.0, // estDisk = 0.00042 * 25.2 = $0.01058 > $0.01 delta
+	}
+	ReconcileBilledCost(&s, 0.11, true, now)
+	if s.LearnedHourlyRate != 0.00125 {
+		t.Fatalf("expected disk-only $0.01 BSS delta not to corrupt LearnedHourlyRate, got %.5f", s.LearnedHourlyRate)
+	}
+}
+
+func TestStaleLearnedStopRateNoDay1Lock(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	day1 := time.Date(2027, 1, 1, 2, 0, 0, 0, loc)
+	s := domain.Server{
+		ID:              1,
+		Name:            "hk2",
+		InPool:          true,
+		Status:          domain.StatusStopped,
+		MaxTrafficGB:    180,
+		MaxCostUSD:      0.45,
+		BilledCostUSD:   0,
+		RunHourlyRate:   0.0014,
+		StopHourlyRate:  0.00042,
+		LearnedStopRate: 0.00070, // stale high rate from previous month ($0.52 > $0.43)
+	}
+	ev := EvaluateServerInTZ(s, day1, "Asia/Shanghai")
+	if ev.ShouldCutoff {
+		t.Fatalf("expected Day 1 $0-billed server not to false-lock on stale LearnedStopRate, got %+v", ev)
+	}
+}

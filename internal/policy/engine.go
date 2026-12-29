@@ -10,18 +10,23 @@ import (
 )
 
 type ServerEval struct {
-	ServerID             int64
-	EffectiveTrafficCap  float64
-	EffectiveCostCap     float64
-	RemainingTrafficGB   float64
-	ProjectedCostUSD     float64
-	ProjectedMonthEndUSD float64
-	EffectiveHourlyRate  float64
-	HasCostProjection    bool
-	CompositeHeadroom    float64
-	DynamicWeight        float64
-	ShouldCutoff         bool
-	CutoffReason         string
+	ServerID              int64
+	EffectiveTrafficCap   float64
+	EffectiveCostCap      float64
+	RemainingTrafficGB    float64
+	TrafficHeadroom       float64
+	RemainingRunnableCost float64
+	CostHeadroom          float64
+	RemainingCostHours    float64
+	MarginalHourlyRate    float64
+	ProjectedCostUSD      float64
+	ProjectedMonthEndUSD  float64
+	EffectiveHourlyRate   float64
+	HasCostProjection     bool
+	CompositeHeadroom     float64
+	DynamicWeight         float64
+	ShouldCutoff          bool
+	CutoffReason          string
 }
 
 type Action struct {
@@ -143,31 +148,51 @@ func EvaluateServerInTZ(s domain.Server, now time.Time, tz string) ServerEval {
 	effCost := ApplyInternalBuffer(s.MaxCostUSD, costBuf)
 
 	remT := math.Max(0, effTraffic-s.UsedTrafficGB)
-	effectiveCostUsed := s.BilledCostUSD
-	if proj.HasProjection && proj.ProjectedMonthEndUSD > effectiveCostUsed {
-		effectiveCostUsed = proj.ProjectedMonthEndUSD
-	}
-	remC := math.Max(0, effCost-effectiveCostUsed)
-
 	tRatio := 1.0
 	if effTraffic > 0 {
 		tRatio = clamp01(remT / effTraffic)
 	}
+
+	// Cost headroom accounts for current projected spend plus fixed disk reserve over the month.
+	balanceCostUsed := s.BilledCostUSD
+	if proj.HasProjection {
+		balTotal := proj.ProjectedCostUSD + proj.BalanceDiskReserve
+		if balTotal > balanceCostUsed {
+			balanceCostUsed = balTotal
+		}
+		if proj.ProjectedMonthEndUSD > balanceCostUsed {
+			balanceCostUsed = proj.ProjectedMonthEndUSD
+		}
+	}
+	remRunnableCost := math.Max(0, effCost-balanceCostUsed)
+	capRunnableCost := effCost
+	if proj.HasProjection && proj.BalanceMonthTotalDisk > 0 && effCost > 0 {
+		capRunnableCost = math.Max(0.01, effCost-proj.BalanceMonthTotalDisk)
+	}
 	cRatio := 1.0
-	if effCost > 0 {
-		cRatio = clamp01(remC / effCost)
+	if capRunnableCost > 0 {
+		cRatio = clamp01(remRunnableCost / capRunnableCost)
+	}
+	remCostHours := 0.0
+	if proj.MarginalRunRate > 0 {
+		remCostHours = remRunnableCost / proj.MarginalRunRate
 	}
 
 	ev := ServerEval{
-		ServerID:             s.ID,
-		EffectiveTrafficCap:  effTraffic,
-		EffectiveCostCap:     effCost,
-		RemainingTrafficGB:   remT,
-		ProjectedCostUSD:     proj.ProjectedCostUSD,
-		ProjectedMonthEndUSD: proj.ProjectedMonthEndUSD,
-		EffectiveHourlyRate:  proj.RunHourlyRate,
-		HasCostProjection:    proj.HasProjection,
-		CompositeHeadroom:    math.Min(tRatio, cRatio),
+		ServerID:              s.ID,
+		EffectiveTrafficCap:   effTraffic,
+		EffectiveCostCap:      effCost,
+		RemainingTrafficGB:    remT,
+		TrafficHeadroom:       tRatio,
+		RemainingRunnableCost: remRunnableCost,
+		CostHeadroom:          cRatio,
+		RemainingCostHours:    remCostHours,
+		MarginalHourlyRate:    proj.MarginalRunRate,
+		ProjectedCostUSD:      proj.ProjectedCostUSD,
+		ProjectedMonthEndUSD:  proj.ProjectedMonthEndUSD,
+		EffectiveHourlyRate:   proj.RunHourlyRate,
+		HasCostProjection:     proj.HasProjection,
+		CompositeHeadroom:     math.Min(tRatio, cRatio),
 	}
 
 	// Realized BSS cost always takes precedence (including upgrading a projected cooldown lock to full-month lock).
@@ -175,6 +200,9 @@ func EvaluateServerInTZ(s domain.Server, now time.Time, tz string) ServerEval {
 		ev.ShouldCutoff = true
 		ev.CutoffReason = domain.LockReasonCost
 		ev.CompositeHeadroom = 0
+		ev.CostHeadroom = 0
+		ev.RemainingRunnableCost = 0
+		ev.RemainingCostHours = 0
 		return ev
 	}
 
@@ -185,20 +213,28 @@ func EvaluateServerInTZ(s domain.Server, now time.Time, tz string) ServerEval {
 			ev.CutoffReason = domain.LockReasonCost
 		}
 		ev.CompositeHeadroom = 0
+		ev.TrafficHeadroom = 0
+		ev.CostHeadroom = 0
 		ev.RemainingTrafficGB = 0
+		ev.RemainingRunnableCost = 0
+		ev.RemainingCostHours = 0
 		return ev
 	}
 
-	if effCost > 0 && proj.HasProjection && proj.ProjectedMonthEndUSD >= effCost {
+	if effCost > 0 && proj.HasProjection && proj.ProjectedMonthEndUSD >= effCost && !(proj.ElapsedMonthHours < 24 && s.BilledCostUSD <= 0 && proj.ProjectedCostUSD < effCost) {
 		ev.ShouldCutoff = true
 		ev.CutoffReason = domain.LockReasonProjectedCost
 		ev.CompositeHeadroom = 0
+		ev.CostHeadroom = 0
+		ev.RemainingRunnableCost = 0
+		ev.RemainingCostHours = 0
 		return ev
 	}
 	if effTraffic > 0 && s.UsedTrafficGB >= effTraffic {
 		ev.ShouldCutoff = true
 		ev.CutoffReason = domain.LockReasonTraffic
 		ev.CompositeHeadroom = 0
+		ev.TrafficHeadroom = 0
 		ev.RemainingTrafficGB = 0
 		return ev
 	}
@@ -254,142 +290,6 @@ func normalizeRevertMode(mode string) string {
 	}
 }
 
-// computeDynamicWeights assigns smooth progressive load-balancing weights (H^2.2 * capScale * failPenalty)
-// so healthier machines naturally absorb proportionally more peak & normal hours without cliff starvation.
-func computeDynamicWeights(eligible []domain.Server, evals map[int64]ServerEval, now time.Time) ([]float64, float64) {
-	n := len(eligible)
-	weights := make([]float64, n)
-	if n == 0 {
-		return weights, 0
-	}
-
-	avgEffT := 0.0
-	for _, s := range eligible {
-		avgEffT += evals[s.ID].EffectiveTrafficCap
-	}
-	avgEffT /= float64(n)
-
-	total := 0.0
-	for i, s := range eligible {
-		ev := evals[s.ID]
-		h := math.Max(0.02, ev.CompositeHeadroom)
-		capScale := 1.0
-		if avgEffT > 0 && ev.EffectiveTrafficCap > 0 {
-			capScale = math.Sqrt(ev.EffectiveTrafficCap / avgEffT)
-		}
-		w := math.Pow(h, 2.2) * capScale
-		// Only penalize active consecutive keep-alive failures (>= 2) within cooldown window.
-		fails := EffectiveKeepAliveFails(s, now)
-		if fails >= domain.MaxKeepAliveFailures {
-			w = 0.001
-		} else if fails >= 2 {
-			w *= 0.35
-		}
-		weights[i] = w
-		ev.DynamicWeight = w
-		evals[s.ID] = ev
-		total += w
-	}
-	return weights, total
-}
-
-// allocateWeightedHours distributes totalHours across N servers proportionally to weights
-// using the Largest Remainder (Hamilton) method for exact integer sums and minimal rounding error.
-func allocateWeightedHours(totalHours int, weights []float64, totalWeight float64) []int {
-	n := len(weights)
-	quotas := make([]int, n)
-	if n == 0 || totalHours <= 0 {
-		return quotas
-	}
-	if totalWeight <= 0 {
-		for i := 0; i < totalHours; i++ {
-			quotas[i%n]++
-		}
-		return quotas
-	}
-
-	type remEntry struct {
-		idx int
-		rem float64
-		w   float64
-	}
-	rems := make([]remEntry, n)
-	assigned := 0
-	for i, w := range weights {
-		exact := float64(totalHours) * (w / totalWeight)
-		q := int(math.Floor(exact))
-		quotas[i] = q
-		assigned += q
-		rems[i] = remEntry{idx: i, rem: exact - float64(q), w: w}
-	}
-	sort.SliceStable(rems, func(i, j int) bool {
-		if math.Abs(rems[i].rem-rems[j].rem) > 1e-9 {
-			return rems[i].rem > rems[j].rem
-		}
-		return rems[i].w > rems[j].w
-	})
-	for i := 0; assigned < totalHours && i < n; i++ {
-		quotas[rems[i].idx]++
-		assigned++
-	}
-	return quotas
-}
-
-// assignWindowContiguous lays out server hour quotas in contiguous blocks rotated by dayOffset
-// so each day shifts prime hours fairly while minimizing ECS stop/start transitions.
-func assignWindowContiguous(hours []int, eligible []domain.Server, quotas []int, dayOffset int, assign map[int]int64) {
-	n := len(eligible)
-	if n == 0 || len(hours) == 0 {
-		return
-	}
-	pos := 0
-	for step := 0; step < n && pos < len(hours); step++ {
-		idx := (step + dayOffset) % n
-		q := quotas[idx]
-		for k := 0; k < q && pos < len(hours); k++ {
-			assign[hours[pos]] = eligible[idx].ID
-			pos++
-		}
-	}
-}
-
-// assignWindowInterleaved distributes normal hours in smooth 2-hour weighted chunks for StrategyContinuousRoundRobin.
-func assignWindowInterleaved(hours []int, eligible []domain.Server, quotas []int, dayOffset int, assign map[int]int64) {
-	n := len(eligible)
-	if n == 0 || len(hours) == 0 {
-		return
-	}
-	rem := make([]int, n)
-	copy(rem, quotas)
-	chunk := 2
-	if len(hours) < n*2 {
-		chunk = 1
-	}
-	pos := 0
-	for pos < len(hours) {
-		progressed := false
-		for step := 0; step < n && pos < len(hours); step++ {
-			idx := (step + dayOffset) % n
-			if rem[idx] <= 0 {
-				continue
-			}
-			take := chunk
-			if rem[idx] < take {
-				take = rem[idx]
-			}
-			for k := 0; k < take && pos < len(hours); k++ {
-				assign[hours[pos]] = eligible[idx].ID
-				rem[idx]--
-				pos++
-				progressed = true
-			}
-		}
-		if !progressed {
-			break
-		}
-	}
-}
-
 func activeOverridesForDate(pool domain.PoolConfig, todayStr string) (map[int]int64, bool) {
 	if len(pool.ManualHourlyOverrides) == 0 {
 		return nil, false
@@ -403,6 +303,11 @@ func activeOverridesForDate(pool domain.PoolConfig, todayStr string) (map[int]in
 // BuildDailySchedule produces the single-source-of-truth 24-hour dynamic load-balancing schedule
 // used by BOTH the Go scheduler and the Web UI Gantt chart.
 func BuildDailySchedule(pool domain.PoolConfig, servers []domain.Server, now time.Time) DailySchedule {
+	sched, _ := buildDailyScheduleWithEvals(pool, servers, now)
+	return sched
+}
+
+func buildDailyScheduleWithEvals(pool domain.PoolConfig, servers []domain.Server, now time.Time) (DailySchedule, map[int64]ServerEval) {
 	loc := loadLocation(pool.Timezone)
 	localNow := now.In(loc)
 	todayStr := localNow.Format("2006-01-02")
@@ -434,7 +339,7 @@ func BuildDailySchedule(pool domain.PoolConfig, servers []domain.Server, now tim
 		return eligible[i].ID < eligible[j].ID
 	})
 
-	weights, totalWeight := computeDynamicWeights(eligible, evals, now)
+	weights, totalWeight := computeDynamicWeights(eligible, evals, pool, now)
 
 	// Balance score & headroom gap
 	balanceScore := 100
@@ -668,7 +573,7 @@ func BuildDailySchedule(pool domain.PoolConfig, servers []domain.Server, now tim
 		AutoRevertMinutes: revertMins,
 		Hours:             hours,
 		ServerPlans:       plans,
-	}
+	}, evals
 }
 
 // ComputeManualUntil calculates when a Mihomo-style manual selection should automatically revert
@@ -932,7 +837,10 @@ func EvaluatePool(pool domain.PoolConfig, servers []domain.Server, now time.Time
 		return eligible[i].ID < eligible[j].ID
 	})
 
-	sched := BuildDailySchedule(pool, servers, now)
+	sched, weightedEvals := buildDailyScheduleWithEvals(pool, servers, now)
+	for id, ev := range weightedEvals {
+		evals[id] = ev
+	}
 	dec.AutoPeakSliceMins = sched.AutoPeakSliceMins
 	inPeak := inHourRange(curHour, pool.PeakStartHour, pool.PeakEndHour)
 	if inPeak {
@@ -1124,38 +1032,6 @@ func inHourRange(hour, start, end int) bool {
 		return hour >= start && hour < end
 	}
 	return hour >= start || hour < end
-}
-
-func pickBest(eligible []domain.Server, evals map[int64]ServerEval, strategy domain.RotationStrategy, excludeID int64) domain.Server {
-	cands := make([]domain.Server, 0, len(eligible))
-	for _, s := range eligible {
-		if excludeID != 0 && s.ID == excludeID {
-			continue
-		}
-		cands = append(cands, s)
-	}
-	if len(cands) == 0 {
-		cands = eligible
-	}
-	sort.SliceStable(cands, func(i, j int) bool {
-		a, b := cands[i], cands[j]
-		if strategy == domain.StrategyExhaustSequential {
-			if a.Priority != b.Priority {
-				return a.Priority < b.Priority
-			}
-			return a.ID < b.ID
-		}
-		ha := evals[a.ID].CompositeHeadroom
-		hb := evals[b.ID].CompositeHeadroom
-		if ha != hb {
-			return ha > hb
-		}
-		if !a.LastActiveAt.Equal(b.LastActiveAt) {
-			return a.LastActiveAt.Before(b.LastActiveAt)
-		}
-		return a.Priority < b.Priority
-	})
-	return cands[0]
 }
 
 func clamp01(v float64) float64 {

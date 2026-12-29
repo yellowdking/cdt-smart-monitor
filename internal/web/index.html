@@ -638,8 +638,8 @@
               高峰时段内，单班突发上限优先级高于全局单次刷新增幅限制，并自动防抖避免同槽位反复切回。
             </div>
             <div class="py-3">
-              <div class="font-semibold text-slate-900 mb-0.5">平滑加权动态负载均衡</div>
-              综合各节点剩余流量/金额比例（H^2.2 渐进权重）与容量规模，使用最大余额法按连续块分配高峰与平峰时段：余量越充裕分配时段越多，按日轮转晚高峰黄金时段，最小化开关机抖动。
+              <div class="font-semibold text-slate-900 mb-0.5">流量与金额双维均衡</div>
+              综合剩余流量、扣除盘费后的剩余可运行金额与小时单价动态分配权重，余量更充裕的节点自动承担更多时段。
             </div>
             <div class="py-3 last:pb-0">
               <div class="font-semibold text-slate-900 mb-0.5">手动排班 + 一键归位</div>

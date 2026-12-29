@@ -780,7 +780,16 @@ func (a *App) evaluateAndExecutePoolLocked(ctx context.Context, now time.Time, a
 							st.Servers[i].LastKeepAliveFailAt = now
 						}
 					}
-					store.AppendEvent(st, "error", srv.Name, "开机/保活失败", err.Error())
+					errMsg := err.Error()
+					if len(st.Events) > 0 && st.Events[0].Server == srv.Name && st.Events[0].Action == "开机/保活失败" && st.Events[0].Message == errMsg {
+						ts := now
+						if loc, lerr := time.LoadLocation(st.Pool.Timezone); lerr == nil {
+							ts = now.In(loc)
+						}
+						st.Events[0].Time = ts.Format("2006-01-02 15:04:05")
+					} else {
+						store.AppendEvent(st, "error", srv.Name, "开机/保活失败", errMsg)
+					}
 					return nil
 				})
 			} else {

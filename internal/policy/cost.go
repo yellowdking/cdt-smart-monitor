@@ -9,13 +9,19 @@ import (
 
 // CostProjection holds live cost projection figures for one server.
 type CostProjection struct {
-	HasProjection        bool
-	RunHourlyRate        float64
-	StopHourlyRate       float64
-	LiveUnbilledUSD      float64
-	ProjectedCostUSD     float64
-	MonthEndDiskReserve  float64
-	ProjectedMonthEndUSD float64
+	HasProjection         bool
+	RunHourlyRate         float64
+	StopHourlyRate        float64
+	BalanceStopRate       float64
+	MarginalRunRate       float64
+	LiveUnbilledUSD       float64
+	ProjectedCostUSD      float64
+	MonthEndDiskReserve   float64
+	ProjectedMonthEndUSD  float64
+	BalanceDiskReserve    float64
+	BalanceMonthTotalDisk float64
+	ElapsedMonthHours     float64
+	RemainingMonthHours   float64
 }
 
 func monthElapsedAndRemainingHours(now time.Time, tz string) (elapsed, remaining float64) {
@@ -33,10 +39,58 @@ func isRunningLikeStatus(status string) bool {
 	return status == domain.StatusRunning || status == domain.StatusStarting || status == domain.StatusStopping
 }
 
+func effectiveCostCapForRates(s domain.Server) float64 {
+	if s.MaxCostUSD <= 0 {
+		return 0
+	}
+	hasProj := s.RunHourlyRate > 0 || s.StopHourlyRate > 0 || s.LearnedHourlyRate > 0 || s.LearnedStopRate > 0 || s.CustomHourlyRate > 0 || s.UnbilledCostUSD > 0
+	buf := domain.InternalCostBufferFallbackUSD
+	if hasProj {
+		buf = domain.InternalCostBufferUSD
+	}
+	return ApplyInternalBuffer(s.MaxCostUSD, buf)
+}
+
+// resolveBalanceStopRate estimates the fixed stopped (disk) hourly rate used for
+// cost-aware load-balancing budgets from Day 1, while ignoring proven free-tier disks.
+func resolveBalanceStopRate(s domain.Server, runRate, avgMonthRate, elapsed, totalMonthHours, effCostCap float64) float64 {
+	var balStop float64
+	if s.LearnedStopRate > 0 {
+		balStop = s.LearnedStopRate
+		if elapsed >= 24 && s.BilledCostUSD > 0 && balStop > avgMonthRate {
+			balStop = avgMonthRate
+		}
+	} else if s.StopHourlyRate > 0 {
+		// If 48h have elapsed with $0 billed, treat disk as free-tier/couponed.
+		if elapsed >= 48 && s.BilledCostUSD <= 0 {
+			balStop = 0
+		} else {
+			balStop = s.StopHourlyRate
+			if elapsed >= 48 && s.BilledCostUSD > 0 && balStop > avgMonthRate {
+				balStop = avgMonthRate
+			}
+			// Never let an unverified list disk price completely zero out a server's
+			// balancing budget before BSS calibration.
+			if effCostCap > 0 && totalMonthHours > 0 {
+				maxUnverified := 0.85 * effCostCap / totalMonthHours
+				if balStop > maxUnverified {
+					balStop = maxUnverified
+				}
+			}
+		}
+	}
+	if runRate > 0 && balStop > runRate {
+		balStop = runRate
+	}
+	return balStop
+}
+
 // EffectiveHourlyRates resolves the effective running and stopped hourly rates
 // from custom override, live Aliyun pricing APIs, and BSS-calibrated learning.
 func EffectiveHourlyRates(s domain.Server, now time.Time, tz string) (runRate, stopRate, monthEndStopRate float64) {
 	elapsed, remaining := monthElapsedAndRemainingHours(now, tz)
+	totalMonthHours := elapsed + remaining
+	effCostCap := effectiveCostCapForRates(s)
 	avgMonthRate := 0.0
 	if elapsed >= 24 && s.BilledCostUSD > 0 {
 		avgMonthRate = s.BilledCostUSD / elapsed
@@ -52,15 +106,21 @@ func EffectiveHourlyRates(s domain.Server, now time.Time, tz string) (runRate, s
 		}
 	}
 
-	// Resolve month-end disk reserve rate conservatively to prevent Day-1 false locks
-	// on free-tier/couponed disks while protecting late-month <$0.50 waiver boundaries.
+	// Resolve month-end disk reserve rate for cutoff protection:
+	// - Always active when LearnedStopRate is observed from BSS.
+	// - After 48h with real BSS billing, active in the last 7 days OR whenever the
+	//   quoted monthly disk cost fits strictly under effCostCap (real PostPaid disk,
+	//   avoiding false Day-1/early locks on couponed high-list-price disks).
 	if s.LearnedStopRate > 0 {
 		monthEndStopRate = s.LearnedStopRate
 		if elapsed >= 24 && s.BilledCostUSD > 0 && monthEndStopRate > avgMonthRate {
 			monthEndStopRate = avgMonthRate
 		}
-	} else if s.StopHourlyRate > 0 && elapsed >= 48 && s.BilledCostUSD > 0 && remaining <= 168 {
-		monthEndStopRate = math.Min(s.StopHourlyRate, avgMonthRate)
+	} else if s.StopHourlyRate > 0 && elapsed >= 48 && s.BilledCostUSD > 0 {
+		fitsBudget := effCostCap > 0 && totalMonthHours > 0 && s.StopHourlyRate*totalMonthHours < effCostCap
+		if remaining <= 168 || fitsBudget {
+			monthEndStopRate = math.Min(s.StopHourlyRate, avgMonthRate)
+		}
 	}
 
 	// Resolve running (compute + disk) rate.
@@ -114,19 +174,37 @@ func ProjectServerCost(s domain.Server, now time.Time, tz string) CostProjection
 		}
 	}
 
-	_, remaining := monthElapsedAndRemainingHours(now, tz)
+	elapsed, remaining := monthElapsedAndRemainingHours(now, tz)
+	totalMonthHours := elapsed + remaining
+	avgMonthRate := 0.0
+	if elapsed >= 24 && s.BilledCostUSD > 0 {
+		avgMonthRate = s.BilledCostUSD / elapsed
+	}
+	effCostCap := effectiveCostCapForRates(s)
+	balStopRate := resolveBalanceStopRate(s, runRate, avgMonthRate, elapsed, totalMonthHours, effCostCap)
+	marginalRunRate := 0.0
+	if runRate > 0 {
+		marginalRunRate = math.Max(runRate-balStopRate, 0.1*runRate)
+	}
+
 	diskReserve := monthEndStopRate * remaining
 	projCost := s.BilledCostUSD + liveUnbilled
 	projMonthEnd := projCost + diskReserve
 
 	return CostProjection{
-		HasProjection:        hasProj,
-		RunHourlyRate:        runRate,
-		StopHourlyRate:       stopRate,
-		LiveUnbilledUSD:      liveUnbilled,
-		ProjectedCostUSD:     projCost,
-		MonthEndDiskReserve:  diskReserve,
-		ProjectedMonthEndUSD: projMonthEnd,
+		HasProjection:         hasProj,
+		RunHourlyRate:         runRate,
+		StopHourlyRate:        stopRate,
+		BalanceStopRate:       balStopRate,
+		MarginalRunRate:       marginalRunRate,
+		LiveUnbilledUSD:       liveUnbilled,
+		ProjectedCostUSD:      projCost,
+		MonthEndDiskReserve:   diskReserve,
+		ProjectedMonthEndUSD:  projMonthEnd,
+		BalanceDiskReserve:    balStopRate * remaining,
+		BalanceMonthTotalDisk: balStopRate * totalMonthHours,
+		ElapsedMonthHours:     elapsed,
+		RemainingMonthHours:   remaining,
 	}
 }
 
@@ -192,12 +270,14 @@ func ReconcileBilledCost(s *domain.Server, newBilled float64, hadBaseline bool, 
 
 	// Auto-learn actual billing rates from observed BSS deltas.
 	if s.AccruedRunHours >= 1.0 {
-		obsRun := delta / s.AccruedRunHours
+		obsRun := 0.0
 		if s.StopHourlyRate > 0 {
 			estDisk := s.StopHourlyRate * (s.AccruedRunHours + s.AccruedStopHours)
 			if delta > estDisk {
 				obsRun = (delta-estDisk)/s.AccruedRunHours + s.StopHourlyRate
 			}
+		} else {
+			obsRun = delta / s.AccruedRunHours
 		}
 		if obsRun > 0 && obsRun < 50 {
 			if s.LearnedHourlyRate <= 0 {
