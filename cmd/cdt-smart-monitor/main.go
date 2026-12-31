@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -115,9 +117,14 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", app.handleIndex)
-	mux.HandleFunc("/favicon.svg", serveStaticAsset("image/svg+xml", web.FaviconSVG))
-	mux.HandleFunc("/favicon.ico", serveStaticAsset("image/x-icon", web.FaviconICO))
-	mux.HandleFunc("/apple-touch-icon.png", serveStaticAsset("image/png", web.AppleTouchIconPNG))
+	mux.HandleFunc("/assets/app.css", serveStaticAsset("text/css; charset=utf-8", web.AppCSS, true))
+	mux.HandleFunc("/assets/regions.js", serveStaticAsset("application/javascript; charset=utf-8", web.RegionsJS, true))
+	mux.HandleFunc("/assets/render.js", serveStaticAsset("application/javascript; charset=utf-8", web.RenderJS, true))
+	mux.HandleFunc("/assets/auth.js", serveStaticAsset("application/javascript; charset=utf-8", web.AuthJS, true))
+	mux.HandleFunc("/assets/app.js", serveStaticAsset("application/javascript; charset=utf-8", web.AppJS, true))
+	mux.HandleFunc("/favicon.svg", serveStaticAsset("image/svg+xml", web.FaviconSVG, false))
+	mux.HandleFunc("/favicon.ico", serveStaticAsset("image/x-icon", web.FaviconICO, false))
+	mux.HandleFunc("/apple-touch-icon.png", serveStaticAsset("image/png", web.AppleTouchIconPNG, false))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -912,14 +919,25 @@ func (a *App) buildStateResponse(now time.Time) stateResponse {
 	}
 }
 
-func serveStaticAsset(contentType string, data []byte) http.HandlerFunc {
+func serveStaticAsset(contentType string, data []byte, revalidate bool) http.HandlerFunc {
+	sum := sha256.Sum256(data)
+	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	cacheControl := "public, max-age=86400"
+	if revalidate {
+		cacheControl = "no-cache"
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("Cache-Control", cacheControl)
+		w.Header().Set("ETag", etag)
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 		if r.Method == http.MethodHead {
 			w.WriteHeader(http.StatusOK)
 			return
