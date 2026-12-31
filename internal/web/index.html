@@ -1306,19 +1306,30 @@
       const servers = appState.servers || [];
       const sched = appState.schedule || null;
       const healthy = servers.filter(s => s.in_pool && !isLockActive(s));
+      const curSlot = (sched && Array.isArray(sched.hours)) ? sched.hours[sched.current_hour] : null;
+      const curPhase = curSlot ? curSlot.phase : '';
+      const activeDutyID = (!p.enabled || curPhase === 'idle' || curPhase === 'exhausted') ? 0 : (p.current_server_id || 0);
 
       const badge = document.getElementById('peakSplitBadge');
       if (sched && sched.mode === 'manual_live') {
         badge.textContent = `✋ 手动值班：${sched.manual_server_name || '已指定'}` + (sched.manual_until ? ` · ${sched.manual_until} 切回` : '');
       } else if (sched && sched.mode === 'manual_slot') {
-        badge.textContent = `🗓 手动排班时段 · 均衡度 ${sched.balance_score}%`;
+        badge.textContent = curPhase === 'idle'
+          ? '🌙 手动休眠时段'
+          : `🗓 手动排班时段 · 均衡度 ${sched.balance_score}%`;
+      } else if (!p.enabled) {
+        badge.textContent = '轮换未启用';
+      } else if (curPhase === 'idle') {
+        badge.textContent = '🌙 休眠时段 · 全池停机';
+      } else if (curPhase === 'exhausted') {
+        badge.textContent = '全池已熔断';
       } else {
         badge.textContent = healthy.length >= 2
           ? `⚡ 智能均衡 ${sched ? sched.balance_score + '%' : ''} · ${healthy.length} 台`
           : `健康节点 ${healthy.length} 台（最低 2 台轮换）`;
       }
 
-      const dutySrv = servers.find(s => s.id === p.current_server_id);
+      const dutySrv = activeDutyID > 0 ? servers.find(s => s.id === activeDutyID) : null;
       const totalTraffic = servers.reduce((acc, s) => acc + (Number(s.used_traffic_gb) || 0), 0);
       let usdCost = 0, cnyCost = 0, hasUSD = false, hasCNY = false;
       servers.forEach(s => {
@@ -1333,7 +1344,17 @@
       });
 
       document.getElementById('kpiHealthy').textContent = `${healthy.length} / ${servers.length}`;
-      document.getElementById('kpiDuty').textContent = dutySrv ? dutySrv.name : '待分配';
+      let dutyLabel = '待分配';
+      if (!p.enabled) {
+        dutyLabel = '未启用';
+      } else if (curPhase === 'idle') {
+        dutyLabel = '休眠中';
+      } else if (curPhase === 'exhausted') {
+        dutyLabel = '全池熔断';
+      } else if (dutySrv) {
+        dutyLabel = (dutySrv.status === 'Running' || dutySrv.status === 'Starting') ? dutySrv.name : `${dutySrv.name} · 待拉起`;
+      }
+      document.getElementById('kpiDuty').textContent = dutyLabel;
       document.getElementById('kpiTraffic').textContent = `${totalTraffic.toFixed(1)} GB`;
 
       const kpiCostEl = document.getElementById('kpiCost');
@@ -1384,13 +1405,13 @@
         renderPasskeys(appState.auth.passkeys || []);
       }
 
-      renderDutyControl(servers, p, sched);
-      renderServers(servers, p.current_server_id);
+      renderDutyControl(servers, p, sched, activeDutyID, curPhase);
+      renderServers(servers, activeDutyID);
       renderGantt(servers, p, sched);
       renderEvents(appState.events || []);
     }
 
-    function renderDutyControl(servers, p, sched) {
+    function renderDutyControl(servers, p, sched, activeDutyID, curPhase) {
       const modeBadge = document.getElementById('dutyModeBadge');
       const scoreBadge = document.getElementById('balanceScoreBadge');
       const pillsBox = document.getElementById('dutySelectorPills');
@@ -1412,6 +1433,12 @@
       } else if (mode === 'manual_slot') {
         modeBadge.textContent = `🗓 ${sched.mode_summary || '手动排班时段'}`;
         modeBadge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs leading-4 border border-sky-300 bg-sky-50 text-sky-900';
+      } else if (curPhase === 'idle') {
+        modeBadge.textContent = '🌙 休眠时段 · 全池停机';
+        modeBadge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs leading-4 border border-slate-300 bg-slate-100 text-slate-700';
+      } else if (curPhase === 'exhausted') {
+        modeBadge.textContent = '全池已熔断';
+        modeBadge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs leading-4 border border-rose-300 bg-rose-50 text-rose-800';
       } else {
         modeBadge.textContent = `⚡ ${sched ? sched.mode_summary : '智能排班运行中'}`;
         modeBadge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs leading-4 border border-emerald-300 bg-emerald-50 text-emerald-800';
@@ -1443,7 +1470,7 @@
         const locked = isLockActive(s);
         const hr = Math.round(serverHeadroom(s) * 100);
         const isManualSelected = mode === 'manual_live' && sched.manual_server_id === s.id;
-        const isCurrentAuto = !isManual && p.current_server_id === s.id;
+        const isCurrentAuto = !isManual && activeDutyID > 0 && activeDutyID === s.id;
         let cls = 'border-slate-300 bg-white text-slate-800 hover:border-indigo-500 hover:text-indigo-800';
         if (locked) {
           cls = 'border-slate-300 bg-slate-100 text-slate-600 opacity-80 cursor-not-allowed';
@@ -1473,25 +1500,36 @@
         const maxC = Number(s.max_cost_usd) || 0;
         const effT = applyBuffer(maxT, 30);
         const hasProj = !!(pl && pl.has_cost_projection);
-        const projC = hasProj ? (Number(pl.projected_month_end_usd) || billedC) : billedC;
+        const projNow = hasProj ? (Number(pl.projected_cost_usd) || billedC) : billedC;
+        const projMonthEnd = hasProj ? (Number(pl.projected_month_end_usd) || projNow) : projNow;
         const effC = (pl && Number(pl.effective_cost_cap) > 0) ? Number(pl.effective_cost_cap) : applyBuffer(maxC, 0.05);
-        const displayC = Math.max(billedC, projC);
+        const displayC = Math.max(billedC, projNow);
         const tPct = Math.max(0, Math.min(100, (usedT / Math.max(1, maxT)) * 100));
         const cPct = Math.max(0, Math.min(100, (displayC / Math.max(0.01, maxC)) * 100));
         const headroomPct = Math.round(serverHeadroom(s) * 100);
-        const isDuty = s.id === currentID;
+        const isDutySlot = currentID > 0 && s.id === currentID;
         const isRun = s.status === 'Running';
+        const isRunLike = isRun || s.status === 'Starting';
+        const isActiveDuty = isDutySlot && isRunLike;
         const locked = isLockActive(s);
         const lockReason = String(s.lock_reason || '').trim();
         const isProjLock = lockReason === 'projected_cost_cutoff';
         const sym = currencySym(s.site);
         const dotCls = isRun ? 'bg-emerald-500 live-dot' : 'bg-slate-400';
         const stText = isRun ? 'text-emerald-800' : 'text-slate-600';
-        const showProj = hasProj && projC > billedC + 0.004;
+        const showLiveProj = hasProj && projNow > billedC + 0.004;
+        const showMonthEndProj = hasProj && (isProjLock || (effC > 0 && projMonthEnd >= effC * 0.85)) && projMonthEnd > displayC + 0.004;
+        const costSuffix = showMonthEndProj
+          ? ` <span class="text-amber-700 font-medium">· 月底 ${sym}${projMonthEnd.toFixed(3)}</span>`
+          : (showLiveProj ? ` <span class="text-amber-700 font-medium">· 实时 ${sym}${projNow.toFixed(3)}</span>` : '');
+        const costAlert = effC > 0 && (displayC >= effC || (showMonthEndProj && projMonthEnd >= effC));
         const hourlyRate = pl && Number(pl.effective_hourly_rate) > 0 ? Number(pl.effective_hourly_rate) : 0;
         const costTitle = hourlyRate > 0
-          ? `实账 ${sym}${billedC.toFixed(3)} · 预估 ${sym}${projC.toFixed(3)} · ${sym}${hourlyRate.toFixed(4)}/h`
+          ? `实账 ${sym}${billedC.toFixed(3)} · 实时 ${sym}${projNow.toFixed(3)} · ${sym}${hourlyRate.toFixed(4)}/h`
           : '';
+        const dutyTag = isActiveDuty
+          ? '<span class="shrink-0 text-xs leading-4 font-semibold px-2 py-0.5 rounded-full bg-indigo-600 text-white">当班中</span>'
+          : (isDutySlot ? '<span class="shrink-0 text-xs leading-4 font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">待拉起</span>' : '');
 
         const cardBody = `
           <div class="p-5 flex flex-col justify-between gap-4 h-full cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 rounded-2xl" tabindex="0" role="button" data-open-detail="${s.id}">
@@ -1500,7 +1538,7 @@
                 <div class="min-w-0">
                   <div class="flex items-center gap-2 min-w-0">
                     <span class="font-semibold text-base leading-6 text-slate-900 truncate">${esc(s.name)}</span>
-                    ${isDuty ? '<span class="shrink-0 text-xs leading-4 font-semibold px-2 py-0.5 rounded-full bg-indigo-600 text-white">当班中</span>' : ''}
+                    ${dutyTag}
                   </div>
                   ${s.region ? `<div class="text-xs leading-4 text-slate-600 truncate mt-0.5" title="${esc(formatRegionLabel(s.region))}">${esc(formatRegionLabel(s.region))}</div>` : ''}
                 </div>
@@ -1525,10 +1563,10 @@
                 <div ${costTitle ? `title="${esc(costTitle)}"` : ''}>
                   <div class="flex justify-between text-sm leading-5 mb-1.5 gap-2">
                     <span class="text-slate-700 shrink-0">本月费用</span>
-                    <span class="font-mono-num font-semibold text-slate-900 text-right">${sym}${billedC.toFixed(3)}${showProj ? ` <span class="text-amber-700 font-medium">· 预估 ${sym}${projC.toFixed(3)}</span>` : ''} <span class="text-slate-600 font-normal">/ ${sym}${maxC.toFixed(2)}</span></span>
+                    <span class="font-mono-num font-semibold text-slate-900 text-right">${sym}${billedC.toFixed(3)}${costSuffix} <span class="text-slate-600 font-normal">/ ${sym}${maxC.toFixed(2)}</span></span>
                   </div>
                   <div class="h-1.5 rounded-full bg-slate-200 overflow-hidden">
-                    <div class="h-full rounded-full ${effC > 0 && displayC >= effC ? 'bg-rose-600' : 'bg-amber-500'}" style="width:${cPct.toFixed(1)}%"></div>
+                    <div class="h-full rounded-full ${costAlert ? 'bg-rose-600' : 'bg-amber-500'}" style="width:${cPct.toFixed(1)}%"></div>
                   </div>
                 </div>
               </div>
@@ -1546,7 +1584,7 @@
             </div>
           </div>`;
 
-        if (isDuty) {
+        if (isActiveDuty) {
           return `<div class="duty-glow-wrap"><div class="duty-glow-inner">${cardBody}</div></div>`;
         }
         return `<div class="server-card-normal rounded-2xl">${cardBody}</div>`;

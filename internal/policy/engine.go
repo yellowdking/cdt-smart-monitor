@@ -40,6 +40,7 @@ type Decision struct {
 	Phase                 string
 	TargetServerID        int64
 	AutoPeakSliceMins     int
+	ClearCurrentDuty      bool
 	ResetSliceTracking    bool
 	PeakOverrideUntil     time.Time
 	ClearManualSelection  bool
@@ -527,6 +528,11 @@ func buildDailyScheduleWithEvals(pool domain.PoolConfig, servers []domain.Server
 
 	mode := "auto"
 	modeSummary := fmt.Sprintf("智能排班 · %s", balanceStatus)
+	if hours[curHour].Phase == "idle" {
+		modeSummary = "休眠时段 · 全池停机"
+	} else if hours[curHour].Phase == "exhausted" {
+		modeSummary = "全池已熔断"
+	}
 	manualUntilStr := ""
 	manualRemainMins := 0
 	manualSrvName := ""
@@ -718,6 +724,7 @@ func EvaluatePool(pool domain.PoolConfig, servers []domain.Server, now time.Time
 
 	if !pool.Enabled {
 		dec.Phase = "disabled"
+		dec.ClearCurrentDuty = pool.CurrentServerID != 0
 		dec.Summary = "智能轮换未启用（单机熔断与抢占式保活正常运行）"
 		return dec
 	}
@@ -759,6 +766,7 @@ func EvaluatePool(pool domain.PoolConfig, servers []domain.Server, now time.Time
 
 	// 3. All exhausted
 	if len(eligible) == 0 {
+		dec.ClearCurrentDuty = pool.CurrentServerID != 0
 		if !inActive {
 			dec.Phase = "idle"
 			dec.Summary = "非使用时段：全池停机"
@@ -781,6 +789,7 @@ func EvaluatePool(pool domain.PoolConfig, servers []domain.Server, now time.Time
 			if ovID == domain.ManualSlotForceIdle {
 				dec.Phase = "idle"
 				dec.ScheduleMode = "manual_slot"
+				dec.ClearCurrentDuty = pool.CurrentServerID != 0
 				dec.Summary = fmt.Sprintf("%02d:00 时段已手动设为休眠停机", curHour)
 				for _, s := range eligible {
 					if s.Status == domain.StatusRunning || s.Status == domain.StatusStarting {
@@ -815,6 +824,7 @@ func EvaluatePool(pool domain.PoolConfig, servers []domain.Server, now time.Time
 	// 5. Idle window -> collective shutdown (overrides keep-alive)
 	if !inActive {
 		dec.Phase = "idle"
+		dec.ClearCurrentDuty = pool.CurrentServerID != 0
 		dec.Summary = "非使用时段：执行全池集体节省停机"
 		for _, s := range eligible {
 			if s.Status == domain.StatusRunning || s.Status == domain.StatusStarting {
@@ -871,7 +881,7 @@ func EvaluatePool(pool domain.PoolConfig, servers []domain.Server, now time.Time
 
 	if current == nil {
 		needSwitch = true
-		if scheduledServer != nil {
+		if scheduledServer != nil && EffectiveKeepAliveFails(*scheduledServer, now) < domain.MaxKeepAliveFailures {
 			forcedTarget = scheduledServer
 			reason = fmt.Sprintf("动态加权排班（%s）由 %s 上岗", sched.BalanceStatus, scheduledServer.Name)
 		} else {

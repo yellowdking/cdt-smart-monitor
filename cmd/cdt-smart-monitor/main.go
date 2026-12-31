@@ -860,7 +860,8 @@ func (a *App) evaluateAndExecutePoolLocked(ctx context.Context, now time.Time, a
 		}
 	}
 
-	if dec.ClearManualSelection || dec.ResetExpiredOverrides || (dec.ResetSliceTracking && dec.TargetServerID != 0) {
+	clearDuty := dec.ClearCurrentDuty || (dec.TargetServerID == 0 && snap.Pool.CurrentServerID != 0)
+	if dec.ClearManualSelection || dec.ResetExpiredOverrides || clearDuty || (dec.ResetSliceTracking && dec.TargetServerID != 0) {
 		_ = a.store.Update(func(st *domain.AppState) error {
 			if dec.ClearManualSelection {
 				st.Pool.ManualServerID = 0
@@ -875,7 +876,12 @@ func (a *App) evaluateAndExecutePoolLocked(ctx context.Context, now time.Time, a
 				st.Pool.ManualScheduleDate = ""
 				store.AppendEvent(st, "info", "轮换池", "新一日重置排班", "昨日手动排班已自动恢复为智能动态排班")
 			}
-			if dec.ResetSliceTracking && dec.TargetServerID != 0 {
+			if clearDuty {
+				st.Pool.CurrentServerID = 0
+				st.Pool.CurrentSliceStartedAt = time.Time{}
+				st.Pool.CurrentSliceStartTrafficGB = 0
+				st.Pool.PeakOverrideUntil = time.Time{}
+			} else if dec.ResetSliceTracking && dec.TargetServerID != 0 {
 				srv := serverMap[dec.TargetServerID]
 				st.Pool.CurrentServerID = dec.TargetServerID
 				st.Pool.CurrentSliceStartedAt = now
@@ -992,10 +998,17 @@ func (a *App) handleSavePool(w http.ResponseWriter, r *http.Request) {
 
 	applyAll := r.URL.Query().Get("sync_limits") == "1"
 	err := a.store.Update(func(st *domain.AppState) error {
-		req.CurrentServerID = st.Pool.CurrentServerID
-		req.CurrentSliceStartedAt = st.Pool.CurrentSliceStartedAt
-		req.CurrentSliceStartTrafficGB = st.Pool.CurrentSliceStartTrafficGB
-		req.PeakOverrideUntil = st.Pool.PeakOverrideUntil
+		if req.Enabled {
+			req.CurrentServerID = st.Pool.CurrentServerID
+			req.CurrentSliceStartedAt = st.Pool.CurrentSliceStartedAt
+			req.CurrentSliceStartTrafficGB = st.Pool.CurrentSliceStartTrafficGB
+			req.PeakOverrideUntil = st.Pool.PeakOverrideUntil
+		} else {
+			req.CurrentServerID = 0
+			req.CurrentSliceStartedAt = time.Time{}
+			req.CurrentSliceStartTrafficGB = 0
+			req.PeakOverrideUntil = time.Time{}
+		}
 		req.LastAllExhaustedAlertAt = st.Pool.LastAllExhaustedAlertAt
 		req.ManualServerID = st.Pool.ManualServerID
 		req.ManualSelectedAt = st.Pool.ManualSelectedAt
@@ -1621,6 +1634,9 @@ func (a *App) handleServerAction(w http.ResponseWriter, r *http.Request) {
 				if st.Servers[i].ID == id {
 					policy.AccrueServerCost(&st.Servers[i], time.Now(), st.Pool.Timezone)
 					st.Servers[i].Status = domain.StatusStopping
+					if !st.Pool.Enabled && st.Pool.CurrentServerID == id {
+						st.Pool.CurrentServerID = 0
+					}
 					store.AppendEvent(st, "info", srv.Name, "手动节省停机", "已下发 StopInstance ("+snap.Pool.StopMode+")")
 					return nil
 				}
@@ -2115,10 +2131,14 @@ func (a *App) buildWeeklyReport(snap domain.AppState, localNow time.Time) (strin
 		if s.Site == domain.SiteChina {
 			sym = "¥"
 		}
-		proj := policy.ProjectServerCost(s, localNow, snap.Pool.Timezone)
+		ev := policy.EvaluateServerInTZ(s, localNow, snap.Pool.Timezone)
 		costStr := fmt.Sprintf("%s%.3f/%s%.2f", sym, s.BilledCostUSD, sym, s.MaxCostUSD)
-		if proj.HasProjection && proj.ProjectedMonthEndUSD > s.BilledCostUSD+0.005 {
-			costStr = fmt.Sprintf("%s%.3f(预估%s%.3f)/%s%.2f", sym, s.BilledCostUSD, sym, proj.ProjectedMonthEndUSD, sym, s.MaxCostUSD)
+		if ev.HasCostProjection {
+			if ev.EffectiveCostCap > 0 && ev.ProjectedMonthEndUSD >= ev.EffectiveCostCap*0.85 && ev.ProjectedMonthEndUSD > s.BilledCostUSD+0.005 {
+				costStr = fmt.Sprintf("%s%.3f(月底预估%s%.3f)/%s%.2f", sym, s.BilledCostUSD, sym, ev.ProjectedMonthEndUSD, sym, s.MaxCostUSD)
+			} else if ev.ProjectedCostUSD > s.BilledCostUSD+0.005 {
+				costStr = fmt.Sprintf("%s%.3f(实时%s%.3f)/%s%.2f", sym, s.BilledCostUSD, sym, ev.ProjectedCostUSD, sym, s.MaxCostUSD)
+			}
 		}
 		fmt.Fprintf(&b, "%s %s (%s): %.2f/%.0f GB | %s\n",
 			icon, s.Name, s.Status, s.UsedTrafficGB, s.MaxTrafficGB, costStr)

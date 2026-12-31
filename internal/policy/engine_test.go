@@ -708,3 +708,64 @@ func TestStaleLearnedStopRateNoDay1Lock(t *testing.T) {
 		t.Fatalf("expected Day 1 $0-billed server not to false-lock on stale LearnedStopRate, got %+v", ev)
 	}
 }
+
+func TestClearCurrentDutyOnIdleExhaustedDisabled(t *testing.T) {
+	loc, _ := time.LoadLocation("Asia/Shanghai")
+	idleTime := time.Date(2027, 1, 1, 1, 5, 0, 0, loc)
+	activeTime := time.Date(2027, 1, 1, 8, 5, 0, 0, loc)
+
+	basePool := domain.PoolConfig{
+		Enabled:         true,
+		Timezone:        "Asia/Shanghai",
+		ActiveStartHour: 8,
+		ActiveEndHour:   24,
+		PeakStartHour:   19,
+		PeakEndHour:     24,
+		Strategy:        domain.StrategySmartHybrid,
+		CurrentServerID: 1,
+	}
+	servers := []domain.Server{
+		{ID: 1, Name: "hk", Site: domain.SiteIntl, InPool: true, Priority: 10, Status: domain.StatusStopped, MaxTrafficGB: 180, MaxCostUSD: 0.45},
+		{ID: 2, Name: "hk2", Site: domain.SiteIntl, InPool: true, Priority: 20, Status: domain.StatusStopped, MaxTrafficGB: 180, MaxCostUSD: 0.45},
+	}
+
+	// 1. Idle sleep window must clear stale CurrentServerID.
+	decIdle := EvaluatePool(basePool, servers, idleTime)
+	if decIdle.Phase != "idle" || decIdle.TargetServerID != 0 || !decIdle.ClearCurrentDuty {
+		t.Fatalf("expected idle phase to set ClearCurrentDuty=true and TargetServerID=0, got %+v", decIdle)
+	}
+
+	// 2. Manual forced idle slot must also clear CurrentServerID.
+	forcedIdlePool := basePool
+	forcedIdlePool.ManualScheduleDate = "2027-01-01"
+	forcedIdlePool.ManualHourlyOverrides = map[int]int64{8: domain.ManualSlotForceIdle}
+	decForceIdle := EvaluatePool(forcedIdlePool, servers, activeTime)
+	if decForceIdle.Phase != "idle" || !decForceIdle.ClearCurrentDuty {
+		t.Fatalf("expected manual forced idle to set ClearCurrentDuty=true, got %+v", decForceIdle)
+	}
+
+	// 3. Disabled pool must clear CurrentServerID.
+	disabledPool := basePool
+	disabledPool.Enabled = false
+	decDisabled := EvaluatePool(disabledPool, servers, activeTime)
+	if decDisabled.Phase != "disabled" || !decDisabled.ClearCurrentDuty {
+		t.Fatalf("expected disabled pool to set ClearCurrentDuty=true, got %+v", decDisabled)
+	}
+
+	// 4. All exhausted pool must clear CurrentServerID.
+	lockedServers := []domain.Server{
+		{ID: 1, Name: "hk", Site: domain.SiteIntl, InPool: true, Status: domain.StatusStopped, MaxTrafficGB: 180, MaxCostUSD: 0.45, UsedTrafficGB: 160},
+	}
+	decExhausted := EvaluatePool(basePool, lockedServers, activeTime)
+	if decExhausted.Phase != "all_exhausted" || !decExhausted.ClearCurrentDuty {
+		t.Fatalf("expected all_exhausted to set ClearCurrentDuty=true, got %+v", decExhausted)
+	}
+
+	// 5. After CurrentServerID is cleared during idle, waking up at 08:05 assigns fresh duty and resets slice tracking.
+	wakePool := basePool
+	wakePool.CurrentServerID = 0
+	decWake := EvaluatePool(wakePool, servers, activeTime)
+	if decWake.TargetServerID == 0 || !decWake.ResetSliceTracking || decWake.ClearCurrentDuty {
+		t.Fatalf("expected clean wake-up duty assignment with ResetSliceTracking=true, got %+v", decWake)
+	}
+}
